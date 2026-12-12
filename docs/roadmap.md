@@ -4,9 +4,16 @@ The single forward list — bugs to fix, features to add, and standing concerns.
 (what already shipped, per release) is `CHANGELOG.md`; the narrative is
 [history.md](history.md). This file is what's *left*.
 
-> ### ▶ WHERE THINGS STAND (v0.57.1, reconciled 2026-11-22)
+> ### ▶ WHERE THINGS STAND (v0.58.0, 2026-12-11)
 >
-> **Current release: v0.57.1 (2026-11-22). Three intersections are back in both Clean
+> **Current release: v0.58.0 (2026-12-11). Clean Road Highway (PDF) has evidence images
+> between two export days** (vs Baseline by day, and the Everything matrix between
+> environments): close-ups of both prints, the changed cell boxed in red. On the
+> 2026-11-03 vs 2026-10-30 dev-site exports, 251 examples covered all 40 changed columns,
+> and a re-read of both prints found no problem. Long image titles wrap. The work PC owes
+> nothing for it; a Clean Road Highway cell built with Evidence images on gets them.
+>
+> v0.57.1 (2026-11-22): **Three intersections are back in both Clean
 > Road Intersection comparisons**: every date of theirs is Excel's day 0, which the
 > builds read as no date, so each comparison listed them as missing (found by the
 > 2026-11-22 audit of the six deliverables). The Master Intersection row now reads
@@ -1010,8 +1017,8 @@ or accept as someday.**
   - [ ] **Ramp Detail evidence adapter** [M] — blocked on the same work-PC PDFs as its print
     parser (below). The TSN side is already in hand: the Ramp Detail statewide TSN print
     (`ground-truth/Ramp Detail TSN print 9.15/` → `tsn_library/ramp_detail/pdf/` once flagged).
-  - [x] **Clean Road Highway (PDF) evidence on its two-day cells — DONE 2026-12-11, not
-    released yet** (`evidence_clean_highway`; vs Baseline by day, and the Everything
+  - [x] **Clean Road Highway (PDF) evidence on its two-day cells — RELEASED v0.58.0
+    (2026-12-11)** (`evidence_clean_highway`; vs Baseline by day, and the Everything
     matrix between environments). The panels are close-ups, because the print's text is
     1.4–3.1 pt. Its vs-TSN side is the CA HIGHWAYS Excel extract, so that lane has none.
     Clean Road Intersection and Ramp (PDF) are not wired.

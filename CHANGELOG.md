@@ -3,6 +3,40 @@
 All notable changes to TSMIS Reports Exporter, newest first. Each GitHub
 release shows only its own section (see `build/gen_release_notes.py`).
 
+## v0.58.0 — 2026-12-11
+
+Clean Road Highway (PDF) comparisons between two export days come with evidence images
+now: both days' prints, zoomed in on the changed cell, which is boxed in red.
+
+**After updating**
+
+On Compare ▸ vs Baseline Matrix, tick *Evidence images* under Matrix options and build a
+Clean Road: Highway (PDF) cell. Cells built by an older version read out of date after
+the update, so build them again; the images come with the comparison. After that, the
+cell's camera refreshes the images without comparing again. The Everything matrix's
+cells between two environments work the same way.
+
+**Clean Road Highway evidence**
+
+- **Close-ups of both prints.** The print is one 52-column table shrunk onto the page,
+  with text of 1.4 to 3.1 pt, so a picture of the whole row could not be read. Each image
+  shows the location columns and the changed cell's neighbours, enlarged, under the
+  column headers. A gray dashed band marks where columns or rows are skipped.
+- **Between two TSMIS prints only.** The vs TSN side is TSN's Excel extract, which has no
+  print to show, so the vs TSN Matrix lists the row under *No evidence* and gives it no
+  camera badge.
+- **Checked on real exports.** On the 2026-11-03 and 2026-10-30 dev-site prints, 251
+  examples covered all 40 changed columns. Each was read back from both PDFs: the red
+  box holds the compared value, and the boxed row is the compared record.
+
+**Fixed**
+
+- **A long value no longer makes an image unreadable.** A title wider than its pictures
+  wraps now instead of widening the image. A 190-character landmark list on route 5 made
+  one image 4,358 px wide, which the workbook shrank until it could not be read; it is
+  1,932 px wide now. Every report's images wrap the same way, and titles that fit are
+  unchanged.
+
 ## v0.57.1 — 2026-11-22
 
 Three intersections are back in both Clean Road Intersection comparisons. Each

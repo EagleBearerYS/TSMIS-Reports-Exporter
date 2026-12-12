@@ -12,7 +12,15 @@ touching.
 
 ## Current status and work
 
-**Current release: v0.57.1 (2026-11-22)** — **three intersections are back in both
+**Current release: v0.58.0 (2026-12-11)** — **Clean Road Highway (PDF) has evidence
+images between two export days**: the vs Baseline Matrix by day and the Everything
+matrix between environments (`evidence_clean_highway`). The print's 1.4–3.1 pt text needs
+close-ups, so the adapter plans windows and row bands (`env_zoom`) that the engine checks
+and renders (`_zoom_plan_problem`, `_zoom_strip`), and a long title wraps at 1,900 px. Its
+vs-TSN side is an Excel extract, so that lane has none
+([comparison-engine.md](comparison-engine.md) §13).
+
+v0.57.1 (2026-11-22): **three intersections are back in both
 Clean Road Intersection comparisons.** Their every date is Excel's day 0, 12/30/1899;
 `clean_road_layers.to_serial` read openpyxl's bare `time(0, 0)` for it as no date, so
 both builds left them out and each comparison listed them as missing. The site's
