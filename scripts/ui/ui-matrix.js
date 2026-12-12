@@ -247,11 +247,13 @@ function syncDayMatrixFormulas() {
 // the toggle is never a mystery switch. The toggle greys out only when NO
 // report is ready.
 //
-// `lane` picks WHICH status the page needs. "tsn" (default) is the vs-TSN
-// story above. "env" is the vs-Baseline page, where both sides are the report's
-// OWN per-route prints from two folders — no TSN print is read at all, so
-// showing "needs its TSN PDFs" there would say a cell can't generate when it
-// can.
+// `lane` picks WHICH status the page needs. The default is the Everything
+// page, whose cells are vs TSN or between two environments. "tsn" is the vs-TSN
+// by-day page: only the vs-TSN story, and a report with images between two
+// TSMIS prints only (Clean Road Highway) is listed as having none there. "env"
+// is the vs-Baseline page, where both sides are the report's OWN per-route
+// prints from two folders — no TSN print is read at all, so showing "needs its
+// TSN PDFs" there would say a cell can't generate when it can.
 function syncEvidenceControls(cbId, countRowId, countId, hintId, layoutId,
                               lane) {
   const ev = (S.st && S.st.evidence) || {};
@@ -286,10 +288,7 @@ function syncEvidenceControls(cbId, countRowId, countId, hintId, layoutId,
     return div;
   };
   const lines = [];
-  const rowLabel = (rk) => {
-    const rep = (ev.reports || []).find((r) => r.key === (ev.row_reports || {})[rk]);
-    return (rep && rep.label) || rk;
-  };
+  const rowLabel = (rk) => evidenceRowLabel(ev, rk);
   if (lane === "env") {
     const labels = (ev.env_rows || []).map(rowLabel);
     if (labels.length) {
@@ -314,19 +313,28 @@ function syncEvidenceControls(cbId, countRowId, countId, hintId, layoutId,
           "prints aren't there yet."));
       }
     }
-    if ((ev.env_rows || []).length) {
+    if (lane !== "tsn" && (ev.env_rows || []).length) {
       lines.push(line("ok",
         "Cross-environment PDF-vs-PDF cells — both environments' own prints",
         "The env cells of the PDF-edition reports render highlighted crops of " +
         "the exact per-route prints each side's comparison parsed (checked per " +
         "cell against the comparison's own recorded read set)."));
+      if ((ev.env_only || []).length) {
+        lines.push(line("ok",
+          `${ev.env_only.join(", ")} — cross-environment cells only`,
+          "Its vs-TSN side is the TSN Excel extract, which has no print to " +
+          "crop, so only its cells between two TSMIS prints get images."));
+      }
     }
   }
-  if ((ev.unsupported || []).length) {
-    lines.push(line("na", `No evidence: ${ev.unsupported.join(", ")}.`,
+  const none = [...(ev.unsupported || []),
+                ...(lane === "tsn" ? (ev.env_only || []) : [])];
+  if (none.length) {
+    lines.push(line("na", `No evidence: ${none.join(", ")}.`,
       "Evidence collection exists only for the PDF-edition reports — a crop " +
       "of an independent print is what makes it a valid spot check of the " +
-      "comparison sheet."));
+      "comparison sheet. A report whose TSN side is an Excel extract has " +
+      "nothing to crop against TSN."));
   }
   hint.replaceChildren(...lines);
 }
@@ -336,7 +344,8 @@ function syncMatrixEvidence() {
 }
 function syncDayMatrixEvidence() {
   syncEvidenceControls("dayMatrixEvidence", "dayMatrixEvidenceCountRow",
-    "dayMatrixEvidenceCount", "dayMatrixEvidenceHint", "dayMatrixEvidenceLayout");
+    "dayMatrixEvidenceCount", "dayMatrixEvidenceHint", "dayMatrixEvidenceLayout",
+    "tsn");
 }
 function syncBaselineMatrixEvidence() {
   syncEvidenceControls("baselineMatrixEvidence", "baselineMatrixEvidenceCountRow",
@@ -352,14 +361,28 @@ function syncBaselineMatrixEvidence() {
 function evidenceActionInfo(rowKey, mode) {
   const ev = (S.st && S.st.evidence) || {};
   if (!ev.deps_ok) return null;
-  // "baseline" rides the SAME lane as "env": both compare two TSMIS folders of
-  // per-route prints — two environments there, two export days here.
-  const lane = (mode === "env" || mode === "baseline") ? ev.env_rows
-    : mode === "tsn" ? ev.rows : null;
-  if (!(lane || []).includes(rowKey)) return null;
-  const repKey = (ev.row_reports || {})[rowKey];
-  const rep = (ev.reports || []).find((r) => r.key === repKey);
-  return { label: (rep && rep.label) || rowKey };
+  if (!evidenceLaneRows(ev, mode).includes(rowKey)) return null;
+  return { label: evidenceRowLabel(ev, rowKey) };
+}
+
+// The rows a matrix mode's cells can generate images for. "baseline" rides the
+// SAME lane as "env": both compare two TSMIS folders of per-route prints — two
+// environments there, two export days here. No mode (a row header that serves
+// either lane) takes both.
+function evidenceLaneRows(ev, mode) {
+  if (mode === "env" || mode === "baseline") return ev.env_rows || [];
+  if (mode === "tsn") return ev.rows || [];
+  if (mode === undefined) return [...(ev.rows || []), ...(ev.env_rows || [])];
+  return [];
+}
+
+// The report a row belongs to, by name: the server's per-row names first (an
+// env-only row such as Clean Road Highway has no TSN report to borrow one from).
+function evidenceRowLabel(ev, rowKey) {
+  const named = (ev.row_labels || {})[rowKey];
+  if (named) return named;
+  const rep = (ev.reports || []).find((r) => r.key === (ev.row_reports || {})[rowKey]);
+  return (rep && rep.label) || rowKey;
 }
 
 // Whether the Evidence images toggle is ON. The per-cell CAMERA (which GENERATES
@@ -370,18 +393,16 @@ function evidenceOn() {
   return !!(S.st && S.st.evidence && S.st.evidence.on);
 }
 
-// A small camera badge on an evidence-SUPPORTED row's header (both matrices).
+// A small camera badge on an evidence-SUPPORTED row's header (every matrix).
 // Only the PDF-edition rows carry one (the 2026-08-05 ruling): their vs-TSN
-// and env lanes render print crops. Every other row gets no badge — the
-// toggle's status lines name them.
-function evidenceRowBadge(rowKey) {
+// and env lanes render print crops. `mode` is the lane the row's cells use on
+// this page ("tsn", "env", "baseline"), so a row with images on the other lane
+// only (Clean Road Highway on a vs-TSN page) gets no badge. Every other row
+// gets none either — the toggle's status lines name them.
+function evidenceRowBadge(rowKey, mode) {
   const ev = (S.st && S.st.evidence) || {};
-  const anyLane = (ev.rows || []).includes(rowKey)
-    || (ev.env_rows || []).includes(rowKey);
-  if (!ev.deps_ok || !anyLane) return null;
-  const repKey = (ev.row_reports || {})[rowKey];
-  const rep = (ev.reports || []).find((r) => r.key === repKey);
-  const label = (rep && rep.label) || rowKey;
+  if (!ev.deps_ok || !evidenceLaneRows(ev, mode).includes(rowKey)) return null;
+  const label = evidenceRowLabel(ev, rowKey);
   const b = document.createElement("span");
   b.className = "mxrh-evbadge";
   b.appendChild(icon("i-camera", "ic"));
@@ -1044,7 +1065,7 @@ async function renderMatrix() {
     const rlabel = snap.row_labels[rk] || rk;
     rh.dataset.rk = rk; rh.dataset.label = rlabel;   // env-access flag target
     lbl.textContent = rlabel; lbl.title = rlabel;
-    const evb = evidenceRowBadge(rk);
+    const evb = evidenceRowBadge(rk, snap.modes[rk]);
     if (evb) lbl.appendChild(evb);
     top.append(lbl, mxHeaderBtns(rlabel,
       async () => {
@@ -1360,7 +1381,7 @@ async function renderDayMatrix() {
     const top = document.createElement("div"); top.className = "mxrh-top";
     const lbl = document.createElement("span"); lbl.className = "mxrh-label";
     lbl.textContent = rlabel + (supported ? "" : " (soon)");
-    const evb = supported ? evidenceRowBadge(rk) : null;
+    const evb = supported ? evidenceRowBadge(rk, "tsn") : null;
     if (evb) lbl.appendChild(evb);
     top.appendChild(lbl);
     if (supported && exportable) {
@@ -1768,7 +1789,7 @@ async function renderBaselineMatrix() {
     const top = document.createElement("div"); top.className = "mxrh-top";
     const lbl = document.createElement("span"); lbl.className = "mxrh-label";
     lbl.textContent = rlabel + (supported ? "" : " (soon)");
-    const evb = supported ? evidenceRowBadge(rk) : null;
+    const evb = supported ? evidenceRowBadge(rk, "baseline") : null;
     if (evb) lbl.appendChild(evb);
     top.appendChild(lbl);
     if (supported && bl.id) {

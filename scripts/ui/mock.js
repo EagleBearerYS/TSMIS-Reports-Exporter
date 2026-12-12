@@ -182,12 +182,23 @@ function makeMockApi() {
       // report families ONLY — rows = the `_pdf` vs-TSN rows, env_rows = the
       // same `_pdf` print-pair placements (Ramp Summary removed), and every
       // other matrix row is named in `unsupported`. Highway Detail (PDF)
-      // joined `rows` in v0.37.0 and `env_rows` in v0.38.3.
+      // joined `rows` in v0.37.0 and `env_rows` in v0.38.3. Clean Road
+      // Highway (PDF) is on `env_rows` only (its TSN side is an Excel extract),
+      // named in `env_only`.
       on: false, examples: 2, layout: "pair", ready: true, deps_ok: true, tsn_pdfs: 27,
       rows: ["highway_detail_pdf", "highway_log_pdf", "highway_sequence_pdf",
              "intersection_detail_pdf", "ramp_detail_pdf"],
-      env_rows: ["highway_detail_pdf", "highway_log_pdf", "highway_sequence_pdf",
-                 "intersection_detail_pdf", "ramp_detail_pdf"],
+      env_rows: ["clean_highway_pdf", "highway_detail_pdf", "highway_log_pdf",
+                 "highway_sequence_pdf", "intersection_detail_pdf", "ramp_detail_pdf"],
+      row_labels: {
+        clean_highway_pdf: "Clean Road: Highway",
+        highway_detail_pdf: "Highway Detail",
+        highway_log_pdf: "Highway Log",
+        highway_sequence_pdf: "Highway Sequence",
+        intersection_detail_pdf: "Intersection Detail",
+        ramp_detail_pdf: "Ramp Detail",
+      },
+      env_only: ["Clean Road: Highway (PDF)"],
       dir: "C:\\demo\\tsn_library\\intersection_detail\\pdf",
       reports: [
         { key: "highway_detail", label: "Highway Detail", tsn_pdfs: 1,
@@ -213,7 +224,7 @@ function makeMockApi() {
                     "Highway Log", "Intersection Summary", "Intersection Detail",
                     "Highway Detail", "Highway Summary", "TSAR: Ramp Summary (Excel)",
                     "Intersection Summary (PDF)", "Highway Summary (PDF)", "Clean Road: Highway",
-                    "Clean Road: Highway (PDF)", "Clean Road: Intersection", "Clean Road: Intersection (PDF)",
+                    "Clean Road: Intersection", "Clean Road: Intersection (PDF)",
                     "Clean Road: Ramp", "Clean Road: Ramp (PDF)"],
     },
   };

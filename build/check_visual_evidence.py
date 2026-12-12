@@ -26,6 +26,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -107,11 +108,19 @@ check("capable() matches rows(), and refuses every non-_pdf row",
 # now carries BOTH lanes; env_capable still proves the hooks, not the registry.
 check("highway_detail_pdf is capable on BOTH lanes (D1 closed in v0.38.3)",
       ve.capable("highway_detail_pdf") and ve.env_capable("highway_detail_pdf"))
-check("the ENV lane covers all five `_pdf` rows and nothing else",
-      sorted(ve._ENV_ADAPTER_MODULES) == ["highway_detail_pdf", "highway_log_pdf",
+check("the ENV lane covers the five vs-TSN `_pdf` rows plus Clean Road "
+      "Highway (PDF), and nothing else",
+      sorted(ve._ENV_ADAPTER_MODULES) == ["clean_highway_pdf",
+                                          "highway_detail_pdf", "highway_log_pdf",
                                           "highway_sequence_pdf",
                                           "intersection_detail_pdf", "ramp_detail_pdf"]
-      and sorted(ve._ENV_ADAPTER_MODULES) == ve.rows())
+      and sorted(set(ve._ENV_ADAPTER_MODULES) - {"clean_highway_pdf"}) == ve.rows())
+# Clean Road Highway's TSN side is the CA HIGHWAYS Excel extract: no print to
+# crop, so it has NO vs-TSN lane. Day against day (or environment against
+# environment) both sides are TSMIS prints, so the env lane carries it.
+check("clean_highway_pdf is env-only (its TSN side is an Excel extract)",
+      ve.env_capable("clean_highway_pdf") and not ve.capable("clean_highway_pdf")
+      and not ve.env_capable("clean_highway") and not ve.capable("clean_highway"))
 check("the self lane is retired everywhere (self_capable False for every row)",
       not any(ve.self_capable(r) for r in ve.rows()))
 check("TSMIS visuals come from each report's (PDF)-edition export subdir",
@@ -419,7 +428,17 @@ try:
         target.flush()
         target.close()
         _moved_save_temp[0] = Path(target.name)
-        os.replace(_save_source, _moved_save_temp[0])
+        # Windows can refuse a rename onto a file closed a moment ago while a
+        # scanner still holds it (WinError 5, seen 2026-12-11 under -j 2).
+        # The move is this check's own staging, so it retries briefly.
+        for attempt in range(50):
+            try:
+                os.replace(_save_source, _moved_save_temp[0])
+                break
+            except PermissionError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.1)
         _save_source.write_bytes(b"same-path decoy")
 
     ve.Workbook.save = _save_then_swap_source
@@ -927,15 +946,21 @@ check("row_reports maps every capable row to its report (the per-cell action's g
 # imaging deps alone (a vs-TSN cell missing its TSN prints reports that per
 # cell); env_rows is the LITERAL four `_pdf` placements — Ramp Summary is
 # REMOVED by the third ruling (report-type rule).
-check("ready == deps alone and env_rows is the LITERAL five `_pdf` "
+check("ready == deps alone and env_rows is the LITERAL six `_pdf` "
       "placements (pinned, not self-derived — RB-4 audit; RS removed, "
-      "HD-PDF added in v0.38.3)",
+      "HD-PDF added in v0.38.3, Clean Road Highway on the env lane only)",
       avail["ready"] == avail["deps_ok"]
-      and avail.get("env_rows") == ["highway_detail_pdf",
+      and avail.get("env_rows") == ["clean_highway_pdf",
+                                    "highway_detail_pdf",
                                     "highway_log_pdf",
                                     "highway_sequence_pdf",
                                     "intersection_detail_pdf",
                                     "ramp_detail_pdf"])
+check("row_labels names the report of every row on either lane (the UI's "
+      "names; an env-only row has no TSN report to borrow one from)",
+      set(avail.get("row_labels", {})) == set(ve.rows()) | set(ve.env_rows())
+      and avail["row_labels"]["clean_highway_pdf"] == "Clean Road: Highway"
+      and avail["row_labels"]["highway_log_pdf"] == "Highway Log")
 check("ramp_summary has NO evidence lane left (env_capable False too)",
       not ve.env_capable("ramp_summary") and not ve.capable("ramp_summary"))
 
@@ -1409,7 +1434,6 @@ finally:
 
 # --------------------------------------------------------------------------- #
 print("on-demand per-cell evidence (v0.23.0): the freshness gate")
-import time                                                # noqa: E402
 import matrix                                              # noqa: E402
 
 tmp3 = Path(tempfile.mkdtemp())

@@ -2828,6 +2828,39 @@ compares the print-only On/Off + Ramp Type columns the Excel export lacks — so
 PDF-consolidated carries the "On/Off" header) and `enumerate_diffs` only samples the
 columns THAT row's comparison counts (pinned in `check_visual_evidence`).
 
+**Clean Road Highway (PDF) is on the env lane only** (`evidence_clean_highway`,
+2026-12-11). Its vs-TSN side is the CA HIGHWAYS Excel extract, which has no print to
+crop, so `capable()` leaves it out; `_ENV_ADAPTER_MODULES` carries it, which covers the
+vs-Baseline matrix's day-against-day cells and the Everything matrix's
+between-environment cells. The vs-TSN pages list it under *No evidence*
+(`gui_api._evidence_view`'s `env_only`) and show no camera badge for it. The print is one
+52-column table scaled to the sheet (1.4–3.1 pt text), so a page-width strip is
+unreadable. The adapter therefore adds `env_zoom(rec, field)`, a CLOSE-UP plan that the
+engine validates (`_zoom_plan_problem`: the red box inside exactly one window and the
+record inside the rendered rows; windows left to right with a gap between them; scale
+and pixel bounds) and renders region by region with pypdfium2 (`_zoom_strip`, about
+22 px to the em). The close-up holds:
+
+- the column labels;
+- the record's line with the lines above and below it;
+- the location columns (county through PM suffix), so a reader can see which row is
+  boxed;
+- the compared cell's neighbours.
+
+A light gray band with a dashed line marks every place the close-up skips part of the
+page, and the legend says so. The site has printed a landmark list 190 characters long
+(route 5's Yolo record, 2026-11-03), and the image title names both compared values in
+full. A title block wider than its panels therefore widens the picture only up to
+`_TITLE_WRAP_W` (1,900 px), then wraps at its spaces (`_header_layout`). Nothing is cut,
+and a block that fits lays out exactly as before. This holds for every report's images,
+though only a value that long reaches it. Locating rides
+`clean_road_print.read_print(geometry=True)`, the conversion's own walk, which now also
+returns each record's page, line and cell extents. A record's key is the env
+comparison's own (`CLEAN_HIGHWAY_PDF._schema` → `published_key_text`), and the route is
+the one the cover confirms (CMP-AUD-049). Locked by `build/check_evidence_clean_highway.py`
+(real Chromium prints of two synthetic days at the site's scales, and the vs-Baseline
+cell built through `build_baseline_cell`).
+
 - **What it produces**, next to the comparison workbook (the `(formulas).xlsx` sibling family):
   `<comparison> (evidence).xlsx` (a Summary sheet + BOTH image layouts embedded, each on its
   own tab — "Evidence (stacked)" for reading, "Evidence (side-by-side)" for pasting; v0.22.1,
@@ -3028,8 +3061,13 @@ columns THAT row's comparison counts (pinned in `check_visual_evidence`).
   evidence support** (`_evidence_view` derives them from `reports.matrix_rows()`
   × `visual_evidence.capable` OR `env_capable`, one entry per report family,
   pushed as `evidence.unsupported`). Supported rows carry a small camera badge
-  on their row header in both matrices — always lit when the imaging deps are
-  present, since no lane needs TSN prints anymore.
+  on their row header — always lit when the imaging deps are present, since no
+  lane needs TSN prints anymore. Since 2026-12-11 the badge follows the lane
+  the page's cells use (`evidenceRowBadge(rowKey, mode)`: the vs-TSN page
+  `tsn`, the vs-Baseline page `baseline`, the Everything page the row's
+  selected mode). So Clean Road Highway (PDF), an env-only row
+  (`evidence.env_only`), has no badge on the vs-TSN page, and a row in a
+  self-check mode, whose cells carry no images, has none either.
 - **Wiring:** ONE hook in `matrix.consolidate_and_compare_tsn(evidence_opts=)` covers both
   matrices' vs-TSN lanes; the self lane decorates through `_run_self_evidence`, and the env
   lane through `matrix.build_cell_comparison(evidence=)` → `_run_env_evidence` (HF-10) and,
@@ -3042,7 +3080,8 @@ columns THAT row's comparison counts (pinned in `check_visual_evidence`).
   under *Comparison output* on all THREE matrix pages (the vs-Baseline page passes
   `lane="env"` to `syncEvidenceControls`, so it states what its own lane needs
   instead of the vs-TSN print inventory, which it never reads); `visual_evidence.availability()` rides the
-  state push (`ready` = deps only; `env_rows` names the five env placements; the per-report
+  state push (`ready` = deps only; `env_rows` names the six env placements, Clean Road
+  Highway's included; `row_labels` names each row's report; the per-report
   print counts remain as TSN-library facts). The render stack (Pillow + pypdfium2) SHIPS
   since v0.21.0 — see [build-and-release.md](build-and-release.md).
 - **On-demand per-cell evidence (v0.23.0):** a camera action on every BUILT, FRESH vs-TSN cell

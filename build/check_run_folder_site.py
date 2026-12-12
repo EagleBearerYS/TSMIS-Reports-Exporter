@@ -401,8 +401,8 @@ def test_compare_labels():
 # machine has LongPathsEnabled=0, so every path must stay under 260.
 _FIELD_OUTPUT_ROOT_LEN = 97 - len("\\comparisons\\tsn-by-day\\2026-07-09 ssor-prod")
 # A generous evidence image name: the longest compared header among the
-# evidence-capable reports is 22 characters once made filename-safe
-# ('LB_OT_SH_Treated_LB_TR'); 30 leaves room for a longer one.
+# evidence-capable reports is 26 characters once made filename-safe (Clean Road
+# Highway's 'THY_LT_O_SHD_TOT_WIDTH_AMT'); 30 leaves room for a longer one.
 _IMAGE_NAME = f"{'H' * 30}_99_stacked.png"
 
 
@@ -424,7 +424,7 @@ def test_evidence_path_budget():
             patch(day_matrix, "OUTPUT_ROOT", tmp), patch(baseline_matrix, "OUTPUT_ROOT", tmp), \
             pinned_site("other"):
         tsn_rows = visual_evidence.rows()
-        env_rows = [r for r in tsn_rows if visual_evidence.env_capable(r)]
+        env_rows = visual_evidence.env_rows()
         worst_tsn = max(_deepest_evidence(
             day_matrix.day_out_path("2026-07-09", src, row), tmp)
             for row in tsn_rows for src in ("ssor-prod", "ssor-test"))

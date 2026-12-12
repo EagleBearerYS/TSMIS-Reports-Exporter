@@ -30,6 +30,11 @@ rows reads back cell-for-cell equal to the Excel export, except where the
 Excel keeps a run of spaces the HTML print collapses (the Ramp Detail print
 class) or a literal `_x000d_` escape the print omits.
 
+`read_print(..., geometry=True)` also returns WHERE each record printed (its
+page, its line's top and bottom, each cell's glyph extent, the page's column
+ranges and header band) — the visual-evidence crops locate a record through
+this same walk, so they can never box a different row than the one read.
+
 Console-free; raises ValueError naming the page and problem.
 """
 import re
@@ -64,13 +69,22 @@ _PDFIUM_LOCK = threading.Lock()
 class PrintRead:
     """One print, read: the cover's route claim, the printed column keys (in
     print order) and every record as a list in `spec.header` order (columns
-    the print doesn't carry are '')."""
+    the print doesn't carry are '').
 
-    def __init__(self, route_claim, printed, rows, pages):
+    `geometry` is None unless the read asked for it; then it is a list the
+    length of `rows`, one dict per record: `page` (a dict shared by every
+    record on that page: its number, width, height, median font size `size`,
+    the column ranges `edges`, the printed `keys` in the same order and the
+    header band `header` = (top, bottom)), the record line's `top` / `bottom`,
+    and `cells` = {column key: (x0, x1)} for every cell that printed text.
+    Coordinates are PDF points, top-down, as pdfplumber measures them."""
+
+    def __init__(self, route_claim, printed, rows, pages, geometry=None):
         self.route_claim = route_claim
         self.printed = printed
         self.rows = rows
         self.pages = pages
+        self.geometry = geometry
 
 
 def _page_parts(page):
@@ -136,7 +150,8 @@ def _cover_route(page):
 
 
 def _header(rects, glyphs, tol, by_label, page_no, name):
-    """The header row's column ranges + keys for one page."""
+    """The header row's column ranges + keys for one page, with the header
+    band's bottom (where the records start) and top."""
     frames = [r for r in rects if r[1] - r[0] >= _FRAME_MIN_W and r[2] >= 0]
     cells = [r for r in rects
              if _CELL_MIN_H < r[3] - r[2] < _CELL_MAX_H and r[1] - r[0] < _CELL_MAX_W]
@@ -160,20 +175,22 @@ def _header(rects, glyphs, tol, by_label, page_no, name):
                 "this report doesn't have — the site's layout has changed; this "
                 "app needs an update for it")
         keys.append(key)
-    return edges, keys, bottom
+    return edges, keys, bottom, top
 
 
-def read_print(path, spec):
+def read_print(path, spec, *, geometry=False):
     """Read one Clean Road print (`spec` = a `clean_road_columns` spec).
     Returns a PrintRead; raises ValueError on anything that isn't the censused
     layout (no table, an unknown or repeated column, a header that changes
-    between pages, a glyph outside every column)."""
+    between pages, a glyph outside every column). `geometry=True` adds where
+    each record printed (see PrintRead) without changing what is read."""
     if not _DEPS_OK:
         raise ValueError("Required components are missing (pypdfium2).")
     name = str(path).replace("\\", "/").rsplit("/", 1)[-1]
     by_label = crc.printed_columns(spec)
     index = {k: i for i, k in enumerate(spec.header)}
     rows, layout = [], None
+    geo = [] if geometry else None
     with _PDFIUM_LOCK:
         pdf = pdfium.PdfDocument(str(path))
         try:
@@ -185,19 +202,24 @@ def read_print(path, spec):
                 page = pdf[page_no - 1]
                 try:
                     glyphs, rects = _page_parts(page)
+                    page_w, page_h = page.get_width(), page.get_height()
                 finally:
                     page.close()
                 if not glyphs:
                     raise ValueError(f"{name}: page {page_no} carries no text")
                 size = statistics.median(g[5] for g in glyphs) or 1.0
                 tol = ROW_TOLERANCE_EM * size
-                edges, keys, band = _header(rects, glyphs, tol, by_label, page_no, name)
+                edges, keys, band, head_top = _header(rects, glyphs, tol, by_label,
+                                                      page_no, name)
                 if len(set(keys)) != len(keys):
                     raise ValueError(f"{name}: page {page_no} prints a column twice")
                 if layout is None:
                     layout = keys
                 elif keys != layout:
                     raise ValueError(f"{name}: page {page_no}'s columns differ from page 2's")
+                page_geo = ({"page": page_no, "width": page_w, "height": page_h,
+                             "size": size, "edges": tuple(edges), "keys": tuple(keys),
+                             "header": (head_top, band)} if geometry else None)
                 starts = [e[0] for e in edges]
                 body = [g for g in glyphs if (g[3] + g[4]) / 2 >= band]
                 for line in _lines(body, tol):
@@ -214,6 +236,14 @@ def read_print(path, spec):
                     for key, mine in zip(keys, cells):
                         row[index[key]] = _text(mine)
                     rows.append(row)
+                    if geometry:
+                        geo.append({
+                            "page": page_geo,
+                            "top": min(g[3] for g in line),
+                            "bottom": max(g[4] for g in line),
+                            "cells": {key: (min(g[1] for g in mine),
+                                            max(g[2] for g in mine))
+                                      for key, mine in zip(keys, cells) if mine}})
         finally:
             pdf.close()
-    return PrintRead(route_claim, tuple(layout or ()), rows, pages)
+    return PrintRead(route_claim, tuple(layout or ()), rows, pages, geo)
