@@ -61,7 +61,7 @@ table in the same change.
 | 9 | Clean Road: Highway (`clean_highway`) | XLSX | ✓ ⁷ | ✓ flat, county+PM key | n/a | ✓ | ✓ | — ⁷ |
 | 10 | Clean Road: Intersection (`clean_intersection`) | XLSX | ✓ ⁷ | ✓ flat, county+PM key | n/a | ✓ | ✓ | — ⁷ |
 | 11 | Clean Road: Ramp (`clean_ramp`) | XLSX | ✓ ⁷ | ✓ flat, county+PM key | n/a | ✓ | ✓ | — ⁷ |
-| 9b–11b | Clean Road: … (PDF) (`clean_highway_pdf` / `clean_intersection_pdf` / `clean_ramp_pdf`) | PDF | ✓ ⁷ (reads the print's table) | ✓ | ✓ | ✓ | ✓ | — ⁷ |
+| 9b–11b | Clean Road: … (PDF) (`clean_highway_pdf` / `clean_intersection_pdf` / `clean_ramp_pdf`) | PDF | ✓ ⁷ (reads the print's table) | ✓ | ✓ | ✓ | ✓ | Highway: cross-env + vs Baseline only ⁷ |
 
 Plus one **consolidate-only source** (not an export type): **TSN Highway Log (PDF)**
 (`cons:tsn_highway_log`) — TSN district prints the user drops into
@@ -128,8 +128,12 @@ retired the separate `input/` folder).
    [Clean Road site exports](#clean-road-site-exports--consolidate-and-compare-v0480)),
    vs TSN against the TSN `CA HIGHWAYS` / `CA INTERSECTIONS` / `CA RAMPS` extracts
    (the columns the site has no source for are context, never counted),
-   PDF-vs-Excel, and cross-environment. **Evidence images are not wired** for these
-   prints yet. Where prod still greys one, `select_report` fails fast. **Since v0.29.0 the HIGHWAY file has a
+   PDF-vs-Excel, and cross-environment. **Evidence images: Clean Road Highway (PDF)
+   only, on its cells between two TSMIS prints** (cross-environment and vs Baseline,
+   2026-12-11, `evidence_clean_highway`: close-ups of both prints, since the print's
+   text is too small to read at page width). Its vs-TSN side is the TSN Excel extract,
+   which has no print to crop, so its vs-TSN cells get none. Intersection and Ramp are
+   not wired yet. Where prod still greys one, `select_report` fails fast. **Since v0.29.0 the HIGHWAY file has a
    different, live path that doesn't need the site at all — the ArcGIS tab**:
    the owner's per-layer ArcGIS exports in `arcgis_layers/` build OUR own
    74-column CA HIGHWAYS table (`consolidate_clean_highway`), the staged TSN
@@ -539,7 +543,7 @@ route / county / postmile columns.
   the full header, one row per record. They auto-consolidate on export finish.
 - **PDF editions** (`consolidate_tsmis_clean_<kind>_pdf`) are read by
   `clean_road_print.py` with **pypdfium2**, because the print is one scaled-to-fit
-  HTML table whose type is tiny (Highway prints at 1.4–1.7 pt). The reader takes the
+  HTML table whose type is tiny (Highway prints at 1.4–3.1 pt). The reader takes the
   cover's `LOCATION CRITERIA: ROUTE <r>` line as the route claim (reconciled against
   the file name, CMP-AUD-049), finds the header cells from the table frame's top
   edge, and maps each printed label back to its column by the site's own header rule

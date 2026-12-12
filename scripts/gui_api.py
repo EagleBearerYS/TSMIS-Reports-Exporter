@@ -449,22 +449,29 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
         try:
             import visual_evidence           # lazy: first call pays the import
             avail = visual_evidence.availability()
-            unsupported = []
+            unsupported, env_only = [], []
             for _rk, label, sub, _i, _a in matrix_rows():
                 # Evidence exists only for the PDF-edition report families
                 # (the 2026-08-05 ruling) — every other row is named here, one
                 # entry per ROW, so the hint states exactly which rows the
                 # toggle will never generate images for (an Excel row is
-                # listed even when its PDF sibling is supported).
-                if (visual_evidence.capable(sub)
-                        or visual_evidence.env_capable(sub)):
-                    continue
-                unsupported.append(label)
+                # listed even when its PDF sibling is supported). A row with
+                # images on the TSMIS-vs-TSMIS lane only (Clean Road Highway:
+                # its TSN side is an Excel extract, no print) is named apart,
+                # so the vs-TSN page can list it as having none there.
+                tsn_lane = visual_evidence.capable(sub)
+                env_lane = visual_evidence.env_capable(sub)
+                if not (tsn_lane or env_lane):
+                    unsupported.append(label)
+                elif not tsn_lane:
+                    env_only.append(label)
             avail["unsupported"] = unsupported
+            avail["env_only"] = env_only
         except Exception:                    # noqa: BLE001 — probe-only
             log.warning("evidence availability probe failed", exc_info=True)
             avail = {"rows": [], "tsn_pdfs": 0, "ready": False, "dir": "",
-                     "reports": [], "deps_ok": False, "unsupported": []}
+                     "reports": [], "deps_ok": False, "unsupported": [],
+                     "env_only": []}
         return {"on": settings.get_evidence_images(),
                 "examples": settings.get_evidence_examples(),
                 "layout": settings.get_evidence_layout(), **avail}

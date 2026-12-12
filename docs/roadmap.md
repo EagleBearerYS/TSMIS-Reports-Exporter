@@ -1010,6 +1010,11 @@ or accept as someday.**
   - [ ] **Ramp Detail evidence adapter** [M] — blocked on the same work-PC PDFs as its print
     parser (below). The TSN side is already in hand: the Ramp Detail statewide TSN print
     (`ground-truth/Ramp Detail TSN print 9.15/` → `tsn_library/ramp_detail/pdf/` once flagged).
+  - [x] **Clean Road Highway (PDF) evidence on its two-day cells — DONE 2026-12-11, not
+    released yet** (`evidence_clean_highway`; vs Baseline by day, and the Everything
+    matrix between environments). The panels are close-ups, because the print's text is
+    1.4–3.1 pt. Its vs-TSN side is the CA HIGHWAYS Excel extract, so that lane has none.
+    Clean Road Intersection and Ramp (PDF) are not wired.
 - [x] **Highway Sequence (PDF) integration — SHIPPED (v0.25.0)** off the first real work-PC print
   set (`ground-truth/HSL PDF + IS Bundle 7.9`, 252 routes): census-first parser
   (`consolidate_tsmis_highway_sequence_pdf` — wrapped-desc hyphen-aware rejoin, PM-less rows, the

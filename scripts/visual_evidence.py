@@ -72,6 +72,7 @@ from pathlib import Path
 
 try:
     import pdfplumber
+    import pypdfium2 as pdfium
     from PIL import Image, ImageDraw, ImageFont
     from openpyxl import Workbook, load_workbook
     from openpyxl.drawing.image import Image as XLImage
@@ -193,19 +194,29 @@ FLAVORS = (FLAVOR_TSN, FLAVOR_ENV)
 # vs-Baseline matrix's two export DAYS render through this same lane, because
 # both sides are per-route prints either way. Highway Detail (PDF) joined in
 # v0.38.3 (roadmap D1), closing the last `_pdf` family with no env adapter.
+# Clean Road Highway (PDF) is on THIS lane only: its vs-TSN side is the TSN
+# Excel extract, which has no print to crop, but day against day (or one
+# environment against another) both sides are the site's own prints. Its
+# print is too small to read at page width, so its adapter also plans a
+# close-up (`env_zoom`, rendered by `_zoom_strip`).
 _ENV_ADAPTER_MODULES = {
     "ramp_detail_pdf": "evidence_ramp_detail",
     "intersection_detail_pdf": "evidence_intersection_detail",
     "highway_log_pdf": "evidence_highway_log",
     "highway_sequence_pdf": "evidence_highway_sequence",
     "highway_detail_pdf": "evidence_highway_detail",          # v0.38.3 (D1)
+    "clean_highway_pdf": "evidence_clean_highway",
 }
+# Report names for the rows the vs-TSN labels above don't cover, so the UI can
+# name every row the env lane renders — the matrix row's own name without its
+# "(PDF)", like the labels above.
+_ENV_ROW_LABELS = {"clean_highway_pdf": "Clean Road: Highway"}
 
 
 def env_capable(row_key):
     """Whether the cross-environment PDF-vs-PDF comparison of `row_key` can be
-    illustrated: the row is one of the four `_pdf`-family ENV placements and
-    its adapter exposes the env hooks (`env_locate` + `env_fields`)."""
+    illustrated: the row is one of the `_pdf`-family ENV placements and its
+    adapter exposes the env hooks (`env_locate` + `env_fields`)."""
     if row_key not in _ENV_ADAPTER_MODULES:
         return False
     adapter = env_adapter_for(row_key)
@@ -278,7 +289,8 @@ def availability():
     run folder, and a vs-TSN cell whose TSN library prints are not dropped yet
     reports that per cell as a skip note rather than disabling the whole
     toggle. The per-report TSN print counts feed the Settings panel;
-    `env_rows` names the four cross-environment PDF-vs-PDF placements."""
+    `env_rows` names the cross-environment PDF-vs-PDF placements and
+    `row_labels` the report each row of either lane belongs to."""
     reports = []
     total = 0
     for key, label in sorted(_TSN_PDF_LABELS.items()):
@@ -291,11 +303,14 @@ def availability():
         total += n
         reports.append({"key": key, "label": label, "tsn_pdfs": n, "dir": str(d),
                         "source": "raw" if key in _TSN_PDFS_IN_RAW else "pdf"})
+    row_labels = {rk: _TSN_PDF_LABELS[rep] for rk, rep in TSN_PDF_REPORT.items()}
+    row_labels.update(_ENV_ROW_LABELS)
     return {"rows": rows(), "tsn_pdfs": total,
             "ready": _DEPS_OK and bool(_ADAPTER_MODULES),
             "dir": next((r["dir"] for r in reports if not r["tsn_pdfs"]),
                         reports[0]["dir"] if reports else ""),
             "reports": reports, "row_reports": dict(TSN_PDF_REPORT),
+            "row_labels": row_labels,
             "env_rows": env_rows(), "deps_ok": _DEPS_OK}
 
 
@@ -924,7 +939,17 @@ def _adapter_sheet(adapter, kind):
     return hook(kind) if hook is not None else None
 
 
-def _legend_for(flavor):
+_ZOOM_LEGEND = (" This report prints too small to read at page width, so each "
+                "panel is a close-up of its print: the column labels on top, "
+                "then the record's row with the row above and below it, "
+                "showing the record's location columns and the compared "
+                "cell's neighbours. A light gray band with a dashed line marks "
+                "each place the close-up skips part of the page (columns "
+                "between the location and the compared cell, or rows between "
+                "the labels and the record).")
+
+
+def _legend_for(flavor, adapter=None):
     """The image-sheet legend — it must assert only what was actually read.
 
     Every panel is a CROP of a print: its glyphs are the document's own, never
@@ -933,14 +958,16 @@ def _legend_for(flavor):
     differ in FORM from the compared value named in the title; and a print
     whose parsed value DISAGREES with the compared value is still rendered,
     with a note line disclosing it (the 2026-08-05 amendment: disagreement is
-    the parser-bug signal this spot check exists to catch)."""
+    the parser-bug signal this spot check exists to catch). An adapter that
+    plans close-ups (`env_zoom`) gets the sentence saying how to read them."""
     if flavor == FLAVOR_ENV:
         return ("Red box = the compared cell in each environment's printed "
                 "export; gray box = the record (its printed lines). Each box "
                 "is a CROP of the print itself, so it shows that print's own "
                 "rendering — separators, padding and date form may differ "
                 "from the compared value the title names, which is the form "
-                "the comparison compared.")
+                "the comparison compared."
+                + (_ZOOM_LEGEND if hasattr(adapter, "env_zoom") else ""))
     return ("Red box = the compared cell in each source print — the TSMIS "
             "per-route PDF export and the TSN print the library was built "
             "from; gray box = the record (its printed lines). Each box is a "
@@ -1511,7 +1538,7 @@ def generate(row_key, consolidated, tsn_path, comparison_path, tsmis_pdf_dir,
                     read_lines=([] if flavor == FLAVOR_ENV else
                                 [("TSMIS PDFs (read)", str(tsmis_pdf_dir)),
                                  ("TSN PDFs (read)", str(tsn_dir))]),
-                    legend=_legend_for(flavor),
+                    legend=_legend_for(flavor, adapter),
                     sides=published.side_labels,
                     reader_version=ledger.reader_version,
                     ledger_digest=ledger_digest,
@@ -1728,9 +1755,12 @@ def _env_example_sides(adapter, ex, field, env_loc, side_labels, page_cache):
     Returns ([(img, label, verified_phrase), (…)], None) or (None, reason).
     The engine enforces the PCOA-FINAL-005 row-rectangle half here for every
     env render: a target box outside the captioned record's own printed lines
-    is refused, whatever an adapter returned."""
+    is refused, whatever an adapter returned. An adapter whose print is too
+    small for a page-width strip plans a close-up (`env_zoom`); the plan is
+    checked by `_zoom_plan_problem` before anything renders."""
     import compare_core
     sides, values = [], []
+    zoom = getattr(adapter, "env_zoom", None)
     for si, label in enumerate(side_labels):
         which = "A" if si == 0 else "B"
         recs = env_loc[si].get(ex["route"], {}).get(ex["key"], [])
@@ -1751,7 +1781,17 @@ def _env_example_sides(adapter, ex, field, env_loc, side_labels, page_cache):
         pdf = Path(rec.get("src") or "")
         if not pdf.is_file():
             return None, "the located record names no readable source print"
-        img = _strip(pdf, page_no, cell_box, yspan, xspan, page_cache)
+        if zoom is None:
+            img = _strip(pdf, page_no, cell_box, yspan, xspan, page_cache)
+        else:
+            plan = zoom(rec, field)
+            problem = _zoom_plan_problem(plan, cell_box, yspan)
+            if problem is not None:
+                return None, problem
+            img = _zoom_strip(pdf, page_no, cell_box, yspan, xspan, plan)
+            if img is None:
+                return None, ("the print's page geometry can't be addressed "
+                              "for a close-up (rotated or offset page)")
         sides.append((img, f"{label}  —  {pdf.name} · page {page_no}",
                       f"the side-{which} print"))
         values.append(adapter.env_value(rec, field))
@@ -1962,6 +2002,159 @@ def _strip(path, page_no, cell_box, record_yspan, xspan, cache):
     d.rectangle([x0 * _SC, y0 * _SC, x1 * _SC, y1 * _SC],
                 outline=(220, 20, 20), width=4)
     return img.crop(_crop_window(img.width, img.height, cell_box, record_yspan))
+
+
+# The close-up an adapter plans with `env_zoom` (Clean Road Highway: 52
+# columns of 1.4-3.1 pt text on a landscape page). Only the planned regions are
+# rendered, straight from the PDF at the plan's scale, so a 10x close-up costs
+# a strip rather than a 50-megapixel page; the pieces are joined with a light
+# gray band carrying a dashed line, so two windows can never be taken for
+# neighbours on the page.
+_ZOOM_SCALE_MAX = 30.0
+_ZOOM_MAX_PIXELS = 12_000_000
+_CUT_PX = 14
+_CUT_FILL = (236, 236, 236)
+_CUT_LINE = (150, 150, 150)
+
+
+def _zoom_rows(plan):
+    """The page bands a close-up renders, top-down: the header band and the
+    record band, or ONE band when they touch (nothing between them to skip)."""
+    band = (float(plan["band"][0]), float(plan["band"][1]))
+    header = plan.get("header")
+    if header is None:
+        return [band]
+    header = (float(header[0]), float(header[1]))
+    if band[0] <= header[1] + 0.01:
+        return [(header[0], band[1])]
+    return [header, band]
+
+
+def _zoom_plan_problem(plan, cell_box, record_yspan):
+    """Why a close-up plan can't render as evidence, or None — the engine's
+    backstop for zoomed crops, whatever the adapter returned: the red box must
+    sit inside exactly ONE window and inside the rendered rows, the record's
+    own line too; windows must run left to right with a gap between them (a
+    marked cut must hide something); and the render must stay bounded."""
+    if not isinstance(plan, dict):
+        return "the record's close-up could not be planned — not evidence-grade"
+    try:
+        scale = float(plan["scale"])
+        windows = [(float(a), float(b)) for a, b in plan["windows"]]
+        rows = _zoom_rows(plan)
+    except (KeyError, TypeError, ValueError, IndexError):   # silent-ok: the returned reason is the example's reported refusal
+        return "the record's close-up plan is malformed — not evidence-grade"
+    if not 0 < scale <= _ZOOM_SCALE_MAX or not windows:
+        return "the record's close-up plan is malformed — not evidence-grade"
+    if (any(b <= a for a, b in windows)
+            or any(windows[i][1] >= windows[i + 1][0]
+                   for i in range(len(windows) - 1))):
+        return ("the close-up's windows overlap or run backwards — not "
+                "evidence-grade")
+    if (any(b <= a for a, b in rows)
+            or any(rows[i][1] > rows[i + 1][0] for i in range(len(rows) - 1))):
+        return "the close-up's rows overlap or run backwards — not evidence-grade"
+    x0, y0, x1, y1 = cell_box
+    if sum(1 for a, b in windows if a <= x0 and x1 <= b) != 1:
+        return ("the compared cell falls outside the close-up's windows — not "
+                "evidence-grade")
+    band = rows[-1]
+    if not (band[0] <= y0 and y1 <= band[1]
+            and band[0] <= record_yspan[0] and record_yspan[1] <= band[1]):
+        return ("the record falls outside the close-up's rows — not "
+                "evidence-grade")
+    pixels = (sum(b - a for a, b in windows) * sum(b - a for a, b in rows)
+              * scale * scale)
+    if pixels > _ZOOM_MAX_PIXELS:
+        return "the close-up would be too large to render — not evidence-grade"
+    return None
+
+
+def _render_region(page, page_w, page_h, region, scale):
+    """One page region (x0, top, x1, bottom in top-down points) rendered at
+    `scale` pixels per point — pdfium crops before it rasterizes."""
+    x0, y0, x1, y1 = region
+    bitmap = page.render(scale=scale,
+                         crop=(x0, page_h - y1, page_w - x1, y0))
+    try:
+        return bitmap.to_pil().convert("RGB")
+    finally:
+        bitmap.close()
+
+
+def _join_cut(images, vertical):
+    """Images joined top-to-bottom (`vertical`) or left-to-right, with a
+    marked cut between each pair: a light gray band with a dashed line."""
+    if len(images) == 1:
+        return images[0]
+    cuts = _CUT_PX * (len(images) - 1)
+    if vertical:
+        w, h = max(im.width for im in images), sum(im.height for im in images) + cuts
+    else:
+        w, h = sum(im.width for im in images) + cuts, max(im.height for im in images)
+    canvas = Image.new("RGB", (w, h), (255, 255, 255))
+    d = ImageDraw.Draw(canvas)
+    pos = 0
+    for i, im in enumerate(images):
+        if i:
+            mid = pos + _CUT_PX // 2
+            if vertical:
+                d.rectangle([0, pos, w - 1, pos + _CUT_PX - 1], fill=_CUT_FILL)
+                for x in range(0, w, 12):
+                    d.line([x, mid, min(w - 1, x + 6), mid], fill=_CUT_LINE, width=2)
+            else:
+                d.rectangle([pos, 0, pos + _CUT_PX - 1, h - 1], fill=_CUT_FILL)
+                for y in range(0, h, 12):
+                    d.line([mid, y, mid, min(h - 1, y + 6)], fill=_CUT_LINE, width=2)
+            pos += _CUT_PX
+        canvas.paste(im, (0, pos) if vertical else (pos, 0))
+        pos += im.height if vertical else im.width
+    return canvas
+
+
+def _zoom_strip(path, page_no, cell_box, record_yspan, xspan, plan):
+    """The close-up for one record, from a plan `_zoom_plan_problem` passed:
+    every window rendered over the plan's rows, the gray record box (the
+    record's printed line, its table width) and the red cell box drawn in
+    page coordinates on each piece, then the pieces joined with marked cuts.
+    Returns None for a page whose geometry the plan can't address (rotated,
+    or a crop box away from the origin)."""
+    scale = float(plan["scale"])
+    pad = float(plan.get("pad", 1.5))
+    rows = _zoom_rows(plan)
+    doc = pdfium.PdfDocument(str(path))
+    try:
+        page = doc[page_no - 1]
+        try:
+            box = page.get_cropbox()
+            if page.get_rotation() or abs(box[0]) > 0.01 or abs(box[1]) > 0.01:
+                return None
+            page_w, page_h = page.get_width(), page.get_height()
+            columns = []
+            for wx0, wx1 in plan["windows"]:
+                parts = []
+                for ry0, ry1 in rows:
+                    region = (max(0.0, wx0), max(0.0, ry0),
+                              min(page_w, wx1), min(page_h, ry1))
+                    im = _render_region(page, page_w, page_h, region, scale)
+                    d = ImageDraw.Draw(im)
+
+                    def at(x, y, region=region):
+                        return ((x - region[0]) * scale, (y - region[1]) * scale)
+
+                    d.rectangle([*at(xspan[0], record_yspan[0] - pad),
+                                 *at(xspan[1], record_yspan[1] + pad)],
+                                outline=(150, 150, 150), width=2)
+                    d.rectangle([*at(cell_box[0], cell_box[1]),
+                                 *at(cell_box[2], cell_box[3])],
+                                outline=(220, 20, 20), width=4)
+                    parts.append(im)
+                columns.append(_join_cut(parts, vertical=True))
+        finally:
+            page.close()
+    finally:
+        doc.close()
+    return _join_cut(columns, vertical=False)
 
 
 def _workbook_cell_str(v):
@@ -2196,41 +2389,100 @@ def _text_w(text, font):
 
 
 def _header_w(title, sub, note=""):
-    """The canvas width the title block needs. The composers size the canvas
-    from the widest of {panels, header}: a title clipped at the canvas edge
-    mid-glyph is the very truncation-without-a-marker defect this bundle
-    retires, so the canvas grows to the text instead of cutting it."""
+    """The canvas width the title block needs on one line each. The composers
+    size the canvas from the widest of {panels, header}: a title clipped at
+    the canvas edge mid-glyph is the very truncation-without-a-marker defect
+    this bundle retires, so the canvas grows to the text instead of cutting
+    it, up to `_TITLE_WRAP_W` (see `_canvas_w`)."""
     return 32 + max(_text_w(title, _font(26, True)),
                     _text_w(sub, _font(17)),
                     _text_w(note, _font(17, True)) if note else 0)
 
 
-def _header(canvas, w, title, sub, note=""):
-    """The title block; returns the y where content starts. `note` renders
-    dark red under the subtitle — it flags something the boxed values
-    themselves don't show (a quote-character difference, or a source form the
-    comparison normalized before comparing)."""
-    del w                        # the canvas is sized to fit; nothing to clip
+# A title block wider than its panels widens the canvas only up to this many
+# pixels; past that its lines wrap at their spaces. A compared value hundreds
+# of characters long (a Clean Road landmark list) otherwise stretched the
+# canvas to thousands of pixels, and the workbook then shrank the whole picture
+# until nothing in it could be read. Nothing is cut: every character is drawn.
+_TITLE_WRAP_W = 1900
+_TITLE_LINE_H = 34
+_SUB_LINE_H = 24
+
+
+def _wrap(text, font, width):
+    """`text` as lines no wider than `width` pixels, broken only at its spaces
+    (the spaces at a break are dropped, every other space kept). A text that
+    fits stays one line, exactly as given; a single word wider than `width`
+    keeps a line of its own, and the canvas widens to hold it."""
+    if not text or _text_w(text, font) <= width:
+        return [text]
+    parts = re.split(r"( +)", text)
+    lines, cur = [], parts[0]
+    for i in range(2, len(parts), 2):
+        if cur and _text_w(cur + parts[i - 1] + parts[i], font) > width:
+            lines.append(cur)
+            cur = parts[i]
+        else:
+            cur += parts[i - 1] + parts[i]
+    lines.append(cur)
+    return lines
+
+
+def _header_layout(title, sub, note, width):
+    """The title block for a canvas `width` pixels wide: the lines to draw as
+    (y, text, font, colour), and the y where the content starts. A block that
+    fits draws exactly as it always has: the title at 12, the subtitle at 50,
+    the note at 80, the content from 84 (114 with a note)."""
+    avail = width - 32
+    fonts = (_font(26, True), _font(17), _font(17, True))
+    blocks = ((title, fonts[0], (20, 20, 20), _TITLE_LINE_H, 38),
+              (sub, fonts[1], (90, 90, 90), _SUB_LINE_H, 30),
+              (note, fonts[2], (165, 20, 20), _SUB_LINE_H, 4 + _NOTE_H))
+    draw, y = [], 12
+    for i, (text, font, fill, line_h, after) in enumerate(blocks):
+        if i == 2 and not note:
+            return draw, y + 4
+        lines = _wrap(text, font, avail)
+        draw += [(y + line_h * k, line, font, fill) for k, line in enumerate(lines)]
+        y += line_h * (len(lines) - 1) + after
+    return draw, y
+
+
+def _canvas_w(content_w, title, sub, note):
+    """The canvas width: the content's, widened by the title block up to
+    `_TITLE_WRAP_W` (past that the block wraps), and by any single word the
+    block can't break."""
+    w = max(content_w, min(_header_w(title, sub, note),
+                           max(content_w, _TITLE_WRAP_W)))
+    draw, _y = _header_layout(title, sub, note, w)
+    return max(w, 32 + max(_text_w(text, font) for _y, text, font, _f in draw))
+
+
+def _header(canvas, layout):
+    """Draws the title block `_header_layout` planned; returns the y where the
+    content starts. The note renders dark red under the subtitle — it flags
+    something the boxed values themselves don't show (a quote-character
+    difference, or a source form the comparison normalized before
+    comparing)."""
+    draw, start = layout
     d = ImageDraw.Draw(canvas)
-    d.text((16, 12), title, font=_font(26, True), fill=(20, 20, 20))
-    d.text((16, 50), sub, font=_font(17), fill=(90, 90, 90))
-    if note:
-        d.text((16, 80), note, font=_font(17, True), fill=(165, 20, 20))
-    return 84 + (_NOTE_H if note else 0)
+    for y, text, font, fill in draw:
+        d.text((16, y), text, font=font, fill=fill)
+    return start
 
 
 def _compose_stacked(title, sub, top_label, top_img, bot_label, bot_img, out,
                      note=""):
     top_img, bot_img = _scaled(top_img, _STACK_W), _scaled(bot_img, _STACK_W)
     lab = 30
-    w = max(top_img.width, bot_img.width) + 32
-    w = max(w, _header_w(title, sub, note),
+    w = max(top_img.width + 32, bot_img.width + 32,
             32 + max(_text_w(top_label, _font(16, True)),
                      _text_w(bot_label, _font(16, True))))
-    hd = 84 + (_NOTE_H if note else 0)
-    h = hd + lab + top_img.height + 14 + lab + bot_img.height + 16
+    w = _canvas_w(w, title, sub, note)
+    head = _header_layout(title, sub, note, w)
+    h = head[1] + lab + top_img.height + 14 + lab + bot_img.height + 16
     canvas = Image.new("RGB", (w, h), (255, 255, 255))
-    y = _header(canvas, w, title, sub, note)
+    y = _header(canvas, head)
     d = ImageDraw.Draw(canvas)
     for label, im in ((top_label, top_img), (bot_label, bot_img)):
         d.text((16, y + 4), label, font=_font(16, True), fill=(31, 56, 100))
@@ -2252,10 +2504,11 @@ def _compose_pair(title, sub, l_label, l_img, r_label, r_img, out, note=""):
     lab_font = _font(16, True)
     l_w = max(l_img.width, _text_w(l_label, lab_font))
     r_w = max(r_img.width, _text_w(r_label, lab_font))
-    w = max(l_w + r_w + 48, _header_w(title, sub, note))
-    h = 84 + (_NOTE_H if note else 0) + lab + col_h + 16
+    w = _canvas_w(l_w + r_w + 48, title, sub, note)
+    head = _header_layout(title, sub, note, w)
+    h = head[1] + lab + col_h + 16
     canvas = Image.new("RGB", (w, h), (255, 255, 255))
-    y0 = _header(canvas, w, title, sub, note)
+    y0 = _header(canvas, head)
     d = ImageDraw.Draw(canvas)
     x = 16
     for label, im, col_w in ((l_label, l_img, l_w), (r_label, r_img, r_w)):
