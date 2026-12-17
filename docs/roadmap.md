@@ -4,21 +4,24 @@ The single forward list — bugs to fix, features to add, and standing concerns.
 (what already shipped, per release) is `CHANGELOG.md`; the narrative is
 [history.md](history.md). This file is what's *left*.
 
-> ### ▶ WHERE THINGS STAND (v0.58.1, 2026-12-17)
+> ### ▶ WHERE THINGS STAND (v0.58.2, 2026-12-17)
 >
-> **Current release: v0.58.1 (2026-12-17). Clean Road prints from the 2026-12-16 export on
-> read again.** The site now ends every print with a "Generated on" line, which the reader
-> refused, so the work PC's Clean Road Highway (PDF) vs Baseline cells failed on 12-17. That
-> line at the end, and a last page with no text, are skipped; all 502 prints of 12-15 and
-> 12-16 read and match the Excel edition cell for cell. The work PC rebuilds the failed
-> cells (B0h).
+> **Current release: v0.58.2 (2026-12-17). Clean Road Highway's new layout reads and
+> compares.** On 2026-12-15 the site removed Median Eff Date, Functional Class Code and
+> Break Desc from both editions (49 printed columns, not 52) and 15 always-empty columns
+> from the Excel file (74 → 56; the other seven unsourced columns stay, still empty).
+> Every Clean Road Highway (Excel) comparison with those exports had stopped ("column
+> layout differs"). Both layouts are known now, and a column any file lacks is greyed,
+> never counted and named on the Notes sheet, in every comparison. The 12-15 vs 12-16
+> Excel cell builds with the PDF cell's 24,749 cells and 458 one-sided segments; 74-column
+> comparisons are unchanged cell for cell. The work PC rebuilds the failed cells (B0h).
+> Exports up to 2026-11-25 have the 74.
 >
-> **Open (found 2026-12-17): the site changed Clean Road Highway on 2026-12-15.** Median Eff
-> Date, Functional Class Code and Break Desc are gone from both editions (49 printed columns,
-> not 52), and the Excel file also dropped 15 always-empty columns (74 → 56; the other seven
-> unsourced columns stay, still empty). Every Clean Road Highway (Excel) comparison with
-> those exports stops ("column layout differs"), and comparisons of the new prints against
-> older exports or TSN count the three as differences. Exports up to 2026-11-25 have the 74.
+> v0.58.1 (2026-12-17): **Clean Road prints from the 2026-12-16 export on read again.** The
+> site now ends every print with a "Generated on" line, which the reader refused, so the
+> work PC's Clean Road Highway (PDF) vs Baseline cells failed on 12-17. That line at the
+> end, and a last page with no text, are skipped; all 502 prints of 12-15 and 12-16 read
+> and match the Excel edition cell for cell.
 >
 > v0.58.0 (2026-12-11): **Clean Road Highway (PDF) has evidence images
 > between two export days** (vs Baseline by day, and the Everything matrix between
@@ -204,7 +207,7 @@ counts as migration drift, not defect — see C4 + D5.
 | # | Item | Notes |
 |---|---|---|
 | B0 | **Refresh the three Clean Road builds on the work PC with v0.51.2 and rebuild the Reports vs ArcGIS and Three-way matrices before any Clean Road comparison is used or delivered again.** | The v0.51.0 builds are wrong in place (the build version was informational until 2026-11-18, so nothing marked them stale): ArcGIS ▸ ArcGIS reports ▸ Refresh all reports, then Reports vs ArcGIS and Three-way ▸ rebuild. The Highway comparisons delivered from v0.51.0 carry more than half false differences by the raw-layer check (`tools/clean_road_layer_check.py`: 54% of the cells it judged, before the independent rows' other roadbed was counted); v0.51.1 took the build to 458 cells off its own layers, v0.51.2 to 2. Re-deliver from v0.51.2 and run the check on the delivered workbook first. The `CRH-SW` vs-TSN canary needs its re-bless (B1). |
-| B0h | **Rebuild the Clean Road (PDF) cells that failed on 2026-12-17 (v0.58.1).** | Compare ▸ vs Baseline Matrix: the Clean Road: Highway (PDF) row, 2026-12-15 and 2026-12-14 against the 2026-12-16 baseline (both ended "1 of 1 attempted: 1 failed" in v0.58.0), then any other matrix's Clean Road PDF row with a 2026-12-16 or later export. The saved prints read as they are. On the dev box the 12-15 vs 12-16 cell built complete: 53,030 segments paired, 440 / 18 one-sided, 24,749 cells on 2,505 segments, 79 evidence examples. Don't run the Clean Road Highway (Excel) rows on exports from 2026-12-15 on yet: they stop on the new 56-column layout (WHERE THINGS STAND). |
+| B0h | **Rebuild the Clean Road cells that failed on 2026-12-17 (v0.58.1 for the PDF rows, v0.58.2 for the Excel rows).** | Compare ▸ vs Baseline Matrix: the Clean Road: Highway (PDF) row, 2026-12-15 and 2026-12-14 against the 2026-12-16 baseline (both ended "1 of 1 attempted: 1 failed" in v0.58.0), then any other matrix's Clean Road PDF row with a 2026-12-16 or later export. The saved prints read as they are. On the dev box the 12-15 vs 12-16 cell built complete: 53,030 segments paired, 440 / 18 one-sided, 24,749 cells on 2,505 segments, 79 evidence examples. Since v0.58.2 also the Clean Road: Highway (Excel) rows with a 2026-12-15 or later export, which stopped with "column layout differs"; on the dev box the 12-15 vs 12-16 Excel cell built complete with the PDF cell's 24,749 cells and 458 one-sided segments, and the eighteen columns the new files lack read grey and uncounted. |
 | B0g | **Build both Clean Road Intersection builds on the work PC (v0.57.1).** | ArcGIS ▸ ArcGIS reports: **Clean Road: Intersection (Master Intersection)** and **(IM tables)** ▸ **Build** / **Refresh**, as of the export day (v0.57.0 builds read *built by an older version of the app*), then Reports vs ArcGIS ▸ their rows (Excel and PDF editions). The Master Intersection files are `clean_intersection_mi_vs_ArcGIS …`; its Notes should name the Master Intersection service as the build's data source and say "layers exported" with the layer's own date. On the dev box the 2026-11-19 export read 16,256 paired, 87 / 128 one-sided, 5,585 cells, and the IM-tables row 16,384, 94 / 0, 3,071 ([comparison-engine.md](comparison-engine.md) §9n). Intersection Detail builds read stale too (they printed Excel's day 0 as 00-01-01); refresh before comparing them again. |
 | B0f | **Refresh Master Intersection on the work PC (v0.56.0) and send it.** | **Done 2026-11-22:** both layer lists read, the layer matched by name at 204, 24,296 rows in 40 s; the export is in the corpus and the comparison built from it shipped in v0.57.0 (B0g). |
 | B0e | **Refresh the layers and rebuild Clean Road Highway on the work PC (v0.54.0).** | (1) ArcGIS ▸ Layers ▸ **Refresh all layers**: the library is 43 layers now; Calibration Point, HPMS F System and Posted Speed Limit are new and come last. Calibration Point is exported with the clause `NetworkId = 2`, a first on a real ArcGIS Pro: if that layer alone fails, send its message from the Layers tab (the other 42 are not affected). Its size is not known from here. (2) ArcGIS ▸ ArcGIS reports: Clean Road Highway and Clean Road Ramp read *built by an older version of the app — refresh it*; refresh them as of the export day. (3) Rebuild the Reports vs ArcGIS and Three-way rows for Clean Road Highway and read the Notes sheet's POINT ROWS and SEGMENTS paragraphs against the counts in [comparison-engine.md](comparison-engine.md) §9n. **2026-11-19: step (1) ran on the work PC with v0.54.0 — 43 of 43 layers, Calibration Point 66,685 rows of `NetworkId = 2`, HPMS F System 883,352, Posted Speed Limit 2,586 (ArcGIS Pro 3.3.5, matched by id, not signed in).** Steps (2) and (3) were run on the dev box with that library and the 2026-11-19 ARS export (§9n "Same-day layers, an ARS export"); the work PC's own rebuild of them is still open. |

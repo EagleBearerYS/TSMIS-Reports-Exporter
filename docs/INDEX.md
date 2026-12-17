@@ -12,13 +12,19 @@ touching.
 
 ## Current status and work
 
-**Current release: v0.58.1 (2026-12-17)** — **Clean Road prints from the 2026-12-16
-export on read again.** The site now ends every print with `Generated on <date>, <time>`,
-under the table (past its right edge) or alone on the last page; `clean_road_print` skips
-exactly that line at the end, and a last page with no text, and still refuses anything
-else outside the columns ([reports.md](reports.md), Clean Road). Open: the same site change
-removed three Clean Road Highway columns from both editions and 15 always-empty ones from
-the Excel file (74 → 56), which the Excel readers still refuse ([roadmap.md](roadmap.md)).
+**Current release: v0.58.2 (2026-12-17)** — **Clean Road Highway's 56-column layout of
+2026-12-15 reads and compares.** The site removed Median Eff Date, Functional Class Code and
+Break Desc from both editions and 15 always-empty columns from the Excel file (74 → 56).
+`clean_road_columns.later_layouts` names each layout by its first export day; every reader
+takes exactly the known headers onto the full one and refuses any other, a print's printed
+columns pick its layout, and a column any file lacks is context in every comparison: grey,
+never counted, named on the Notes sheet ([reports.md](reports.md), Clean Road). Two
+74-column files compare as before, cell for cell.
+
+v0.58.1 (2026-12-17): **Clean Road prints from the 2026-12-16 export on read again.** The
+site now ends every print with `Generated on <date>, <time>`, under the table (past its
+right edge) or alone on the last page; `clean_road_print` skips exactly that line at the
+end, and a last page with no text, and still refuses anything else outside the columns.
 
 v0.58.0 (2026-12-11): **Clean Road Highway (PDF) has evidence
 images between two export days**: the vs Baseline Matrix by day and the Everything

@@ -3,6 +3,36 @@
 All notable changes to TSMIS Reports Exporter, newest first. Each GitHub
 release shows only its own section (see `build/gen_release_notes.py`).
 
+## v0.58.2 — 2026-12-17
+
+Clean Road Highway comparisons work with the site's new Excel files (exports from
+2026-12-15 on), and the three columns the site removed no longer count as differences.
+
+**After updating**
+
+Build the Clean Road: Highway (Excel) cells that stopped with "column layout differs"
+again. The saved files read as they are, so nothing needs exporting again. As after any
+update, cells built by an older version read out of date until they are built again.
+
+**Fixed**
+
+- **The new Clean Road Highway Excel files compare.** Since the 2026-12-15 export the
+  site's file has 56 columns instead of 74, and every comparison with it stopped. The app
+  now knows both layouts. On the work PC's 2026-12-15 and 2026-12-16 exports the Excel
+  comparison builds and finds the same 24,749 changed cells and 458 one-sided segments as
+  the PDF comparison.
+- **The removed columns are shown greyed and never counted.** When a file in a
+  comparison doesn't have Median Eff Date, Functional Class Code, Break Desc or the 15
+  columns that were always empty, those columns are greyed and not counted, and the
+  Notes sheet names them. This applies to every comparison: between days or
+  environments, three days, PDF vs Excel, vs TSN, vs ArcGIS and the three-way. Before, a
+  new print compared with an older export counted all three as differences wherever the
+  older file had a value, and compared with TSN or the ArcGIS build it counted Median Eff
+  Date and Break Desc.
+- Comparisons between two older 74-column exports are unchanged, cell for cell.
+- A file or print in any other layout still stops with an error that says so, so a new
+  change is never read wrong.
+
 ## v0.58.1 — 2026-12-17
 
 Clean Road PDF comparisons work again with exports from 2026-12-16 on. The site now ends
