@@ -568,7 +568,10 @@ def _open(path):
 
 def load_site(path, profile, *, pdf, same_source=False, collapse=False):
     """Side A (and the self-check's side B): a consolidated SITE export —
-    `clean_road_consolidate`'s sheet with "Route" + the export's exact header.
+    `clean_road_consolidate`'s sheet with "Route" + the export's header, in a
+    layout `clean_road_columns.excel_layouts` knows. Returns (rows, absent):
+    the rows on the full header, and the columns the file's layout doesn't
+    carry (they read blank; every caller shows them greyed, never counted).
     `pdf` True = the print consolidation (marker required), False = the Excel
     one (marker refused)."""
     spec = profile.spec
@@ -591,22 +594,30 @@ def load_site(path, profile, *, pdf, same_source=False, collapse=False):
         header = [_s(c) for c in (next(it, None) or ())]
         while header and not header[-1]:
             header.pop()
-        if header != ["Route"] + list(spec.header):
+        absent = (crc.absent_columns(spec, header[1:]) if header[:1] == ["Route"]
+                  else None)
+        if absent is None:
             raise ValueError(
-                f"{name} is not a consolidated {label} workbook with the "
-                f"{len(spec.header)}-column export header — re-consolidate it "
-                "with this version.")
+                f"{name} is not a consolidated {label} workbook in a column "
+                "layout this version knows — re-consolidate it with this version.")
+        proj = crc.projection(spec, header[1:])
         rows = []
         for r in it:
             if not ctc.row_has_data(r):
                 continue
-            vals = list(r[1:1 + len(spec.header)])
-            vals += [None] * (len(spec.header) - len(vals))
+            vals = crc.project(proj, r[1:])
             rows.append(_row(profile, vals, "site", f"{name} ({spec.sheet})",
                              same_source=same_source, collapse=collapse))
-        return rows
+        return rows, absent
     finally:
         wb.close()
+
+
+def absent_context(spec, context, absent):
+    """A comparison's context columns plus the columns a file's layout doesn't
+    carry, in header order (`load_site`'s `absent`)."""
+    shown = set(context) | set(absent)
+    return tuple(c for c in spec.header if c in shown)
 
 
 def _tsn_values(profile, raw):
@@ -807,15 +818,21 @@ class _CleanRoadCompare:
     def suggest_name(self, path_a=None):
         return f"{self._tag}_Comparison {today_str()}.xlsx"
 
-    def _load_pair(self, path_a, path_b):
+    def _load_pair(self, path_a, path_b, found=None):
+        """The two sides' rows; `found["absent"]` receives the columns a site
+        file's layout doesn't carry."""
         p = self._profile
         if self._flavor == "pdf_excel":
-            rows_a = load_site(path_a, p, pdf=True, same_source=True)
-            rows_b = load_site(path_b, p, pdf=False, same_source=True)
+            rows_a, absent_a = load_site(path_a, p, pdf=True, same_source=True)
+            rows_b, absent_b = load_site(path_b, p, pdf=False, same_source=True)
         else:
-            rows_a = rows_as_written(p, load_site(
-                path_a, p, pdf=(self._flavor == "pdf_tsn"), collapse=self._collapse))
-            rows_b = rows_as_written(p, load_tsn(path_b, p, collapse=self._collapse))
+            rows_a, absent_a = load_site(
+                path_a, p, pdf=(self._flavor == "pdf_tsn"), collapse=self._collapse)
+            rows_a = rows_as_written(p, rows_a)
+            rows_b, absent_b = rows_as_written(
+                p, load_tsn(path_b, p, collapse=self._collapse)), ()
+        if found is not None:
+            found["absent"] = absent_context(p.spec, absent_a, absent_b)
         return rows_a, rows_b, None
 
     def compare(self, path_a, path_b, out_path, events=None, confirm_overwrite=None,
@@ -823,21 +840,34 @@ class _CleanRoadCompare:
         # Per call, never on the shared instance: the matrix runs cells in
         # parallel, and each one's Notes must describe its own two files.
         found = {}
+        spec = self._profile.spec
 
         def loader(a, b):
-            rows_a, rows_b, extra = self._load_pair(a, b)
+            rows_a, rows_b, extra = self._load_pair(a, b, found)
             found["lines"] = unplaced_note_lines(
-                self._profile.spec, rows_a, rows_b,
-                self.file_a_label, self.file_b_label)
+                spec, rows_a, rows_b, self.file_a_label, self.file_b_label)
             return rows_a, rows_b, extra
 
         def notes(wb):
+            absent = found.get("absent", ())
             return ctc.make_notes_writer(
                 self._notes_title,
-                tuple(self._notes) + tuple(found.get("lines", ())))(wb)
+                tuple(self._notes)
+                + ((crc.absent_note(spec, absent),) if absent else ())
+                + tuple(found.get("lines", ())))(wb)
+
+        def schema():
+            # Built once the files are read: a column a site file's layout
+            # doesn't carry is context — shown greyed, never counted.
+            sc = replace(self._schema, legend_writer=notes)
+            absent = found.get("absent", ())
+            if absent:
+                sc = replace(sc, context_fields=absent_context(
+                    spec, sc.context_fields, absent), context_header_fill="808080")
+            return sc
 
         return ctc.run_files_compare(
-            replace(self._schema, legend_writer=notes), path_a, path_b, out_path,
+            schema, path_a, path_b, out_path,
             banner=(f"{self._profile.spec.label} Comparison — {self.file_a_label} "
                     f"vs {self.file_b_label}"),
             has_route=True, loader=loader, deps_ok=_DEPS_OK,

@@ -80,6 +80,7 @@ except ImportError:
     _DEPS_OK = False
 
 import clean_highway_columns as chc
+import clean_road_columns as crc
 import clean_road_layers as crl
 import clean_road_sources as crs
 import compare_clean_highway_tsn as cht
@@ -382,17 +383,19 @@ def _load_pair(build_path, export_path, found=None):
     HTML does. The build's segments are joined the way the site's file is cut
     (`_join_unchanged`) and its zero-length rows read either stretch that
     meets at their postmile (`_settle_point_rows`); `found["joined"]` and
-    `found["points"]` receive the counts for the Notes."""
+    `found["points"]` receive the counts for the Notes, and `found["absent"]`
+    the columns the export's layout doesn't carry."""
     pdf = _is_print(export_path)
     rows_a, spans = _read_build(build_path, collapse=pdf)
     _tolls_as_site(rows_a)
-    rows_b = crt.load_site(export_path, _PROFILE, pdf=pdf, collapse=pdf)
+    rows_b, absent = crt.load_site(export_path, _PROFILE, pdf=pdf, collapse=pdf)
     rows_a, spans, joined = _join_unchanged(
         rows_a, spans, {(r[0], r[_KEY_AT]) for r in rows_b})
     points = _settle_point_rows(rows_a, spans, rows_b)
     if found is not None:
         found["joined"] = joined
         found["points"] = points
+        found["absent"] = absent
     return (crt.rows_as_written(_PROFILE, ctc.same_source_render_rows(rows_a)),
             crt.rows_as_written(_PROFILE, ctc.same_source_render_rows(rows_b)), None)
 
@@ -450,13 +453,14 @@ def _points_line(points):
         "the build writes END = BEGIN and length 0.")
 
 
-def _notes_lines(build_path, export_path, unplaced, joined=None, points=None):
+def _notes_lines(build_path, export_path, unplaced, joined=None, points=None,
+                 absent=()):
     facts = _facts(build_path)
     asof = facts.get("asof") or "(unknown)"
     drop = facts.get("drop_exported") or "(unknown)"
     day = _export_day(export_path) or "an unrecorded day"
     edition = "print (read back from its PDF)" if _is_print(export_path) else "Excel export"
-    counted = set(SHARED_HEADER) - set(CONTEXT_FIELDS)
+    counted = set(SHARED_HEADER) - set(CONTEXT_FIELDS) - set(absent)
     return (
         f"Side A ({SIDE_A}) is OUR Clean Road Highway file, rebuilt from the "
         f"ArcGIS layer library as of {asof} (layers exported {drop}). Side B "
@@ -504,7 +508,7 @@ def _notes_lines(build_path, export_path, unplaced, joined=None, points=None):
         "(the site writes the LRS odometer, the build its PM-continued "
         "cumulative), THY_LAST_SIG_CHG_DATE, THY_FUNCTIONAL_CLASS_CODE and the "
         "extract date.",
-    ) + tuple(unplaced) + (
+    ) + ((crc.absent_note(_SPEC, absent),) if absent else ()) + tuple(unplaced) + (
         "Column match table — each THY column · the ArcGIS layer (# = the "
         "number the vendor's list gives it) and field the build paints it "
         "from · whether the list covers it · counted here or shown as context:",
@@ -532,7 +536,8 @@ def _schema_for(build_path, export_path, found):
         return ctc.make_notes_writer(
             f"{REPORT_NAME}: comparison notes",
             _notes_lines(build_path, export_path, found.get("unplaced", ()),
-                         found.get("joined"), found.get("points")))(wb)
+                         found.get("joined"), found.get("points"),
+                         found.get("absent", ())))(wb)
 
     schema = replace(_BASE_SCHEMA, legend_writer=notes)
     skipped, marked, _withheld = cht._build_skip_facts(build_path)
@@ -542,6 +547,17 @@ def _schema_for(build_path, export_path, found):
             lambda: "SOURCE COVERAGE — " + cht._coverage_sentence(
                 skipped, marked, None)))
     return schema
+
+
+def _with_absent(schema, found):
+    """`schema` once the files are read: a column the export's layout doesn't
+    carry (Clean Road Highway from 2026-12-15) is context — shown greyed, never
+    counted."""
+    absent = found.get("absent", ())
+    if not absent:
+        return schema
+    return replace(schema, context_fields=crt.absent_context(
+        _SPEC, schema.context_fields, absent), context_header_fill="808080")
 
 
 def suggest_name(_build_path=None):
@@ -559,8 +575,9 @@ def compare(build_path, export_path, out_path, events=None,
             _SPEC, rows_a, rows_b, SIDE_A, SIDE_B)
         return rows_a, rows_b, extra
 
+    schema = _schema_for(build_path, export_path, found)
     return ctc.run_files_compare(
-        _schema_for(build_path, export_path, found), build_path, export_path,
+        lambda: _with_absent(schema, found), build_path, export_path,
         out_path, banner=f"Clean Road Highway Comparison — {SIDE_A} vs {SIDE_B}",
         has_route=True, loader=loader, deps_ok=_DEPS_OK,
         deps_msg="Required components are missing (openpyxl).",

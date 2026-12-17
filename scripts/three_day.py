@@ -42,7 +42,7 @@ Console-free: progress via the Events sink, exceptions raised.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import artifact_store
@@ -802,6 +802,19 @@ def is_flat(adapter):
     return adapter.side_loader is None and adapter.sheet_name is not None
 
 
+def _layout_notes(sides):
+    """The Notes lines the loaded sides claim about their export layout (a
+    Clean Road Highway day from 2026-12-15 names the columns its file no
+    longer carries), each once, in day order."""
+    out = []
+    for side in sides:
+        claim = side.raw_identity_claims.get("export_layout") or {}
+        note = claim.get("note")
+        if note and note not in out:
+            out.append(note)
+    return tuple(out)
+
+
 def _coverage(side, label):
     """(notes, incomplete) of one loaded side — the two-day comparison's own
     fail-closed reading of a loader's coverage claims
@@ -907,6 +920,11 @@ def compare_days(adapter, folders, days, out_path, *, events=None,
         sc = adapter._schema(headers[0], days[1], days[0])
     except ValueError as e:
         return _error(str(e))
+    base_context = tuple(sc.context_fields)
+    if getattr(adapter, "schema_from_sides", None) is not None:
+        # A column a day's export layout doesn't carry (Clean Road Highway from
+        # 2026-12-15) is shown and never counted, as in the two-day comparison.
+        sc = adapter.schema_from_sides(sc, tuple(loaded))
     if adapter.physical_key_builder is not None and sc.key_normalizer is None:
         return _error(f"The {name} files do not carry the columns this "
                       "comparison keys a record on, so the three days cannot be "
@@ -938,6 +956,11 @@ def compare_days(adapter, folders, days, out_path, *, events=None,
     }
     if incomplete:
         meta["partial_reasons"] = tuple(warnings)
+    layout_notes = _layout_notes(loaded)
+    if layout_notes:
+        import three_day_workbook as book    # lazy: the openpyxl writer
+        meta["notes"] = (book.standard_notes(replace(sc, context_fields=base_context),
+                                             days) + layout_notes)
     return run(sc, rows, days, out_path, meta=meta, events=events,
                commit_guard=commit_guard,
                input_completion=outcome.PARTIAL if incomplete else None,

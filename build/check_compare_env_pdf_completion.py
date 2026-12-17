@@ -72,8 +72,12 @@ def test_each_converter_result_becomes_a_loaded_side():
     state = {"partial": True}
 
     def stub_xlsx(_folder, _label, _subdir, _sheet, _report, _events,
-                  expected_header=None, value_normalizer=None):
-        rows, header = _converted_rows(expected_header)
+                  expected_header=None, value_normalizer=None,
+                  expected_headers=None):
+        # A loader given several known layouts locks to one of them (the
+        # Clean Road prints since v0.58.2): the stub takes the first.
+        rows, header = _converted_rows(
+            expected_header or (expected_headers[0] if expected_headers else None))
         skips = ["converted workbook could not be read"] if state["partial"] else []
         return rows, header, skips
 

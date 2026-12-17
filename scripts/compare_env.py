@@ -198,11 +198,14 @@ def _find_input_dir(base, subdir, pattern):
 # ---------------------------------------------------------------------------
 
 def _load_xlsx_side(folder, label, subdir, sheet_name, report_name, events,
-                    expected_header=None, value_normalizer=None):
+                    expected_header=None, value_normalizer=None,
+                    expected_headers=None):
     """Read every per-route XLSX under one side into consolidated-shape rows
     ([route, *row]) the way the consolidators do: the header is locked from
     the first readable file (or must equal `expected_header` when the report
-    pins one); files that disagree are skipped LOUDLY. Returns
+    pins one, or be one of `expected_headers` when the report knows several
+    layouts — the first such file locks it); files that disagree are skipped
+    LOUDLY. Returns
     (rows, header, skipped) — `skipped` is the list of "<side> <file>: <reason>"
     strings that the caller folds into the comparison's incompleteness warning,
     so a route unreadable on a side can never masquerade as a clean match.
@@ -217,6 +220,7 @@ def _load_xlsx_side(folder, label, subdir, sheet_name, report_name, events,
             f"No {report_name} files were found for the {label} side:\n{in_dir}\n\n"
             f"Export the {report_name} report on that environment first.")
     header = list(expected_header) if expected_header else None
+    known = [list(h) for h in expected_headers] if expected_headers else None
     rows = []
     skipped = []
     seen_routes = set()
@@ -247,7 +251,7 @@ def _load_xlsx_side(folder, label, subdir, sheet_name, report_name, events,
             # so it's consistent across files (the h != header check still holds).
             h = [v if (v is not None and str(v).strip() != "")
                  else f"(col {get_column_letter(i + 1)})" for i, v in enumerate(h)]
-            if header is None:
+            if header is None and (known is None or h in known):
                 header = h
             if h != header:
                 events.on_log(f"  [{label}] {p.name}: column layout differs; "
@@ -988,7 +992,8 @@ class EnvCompare:
                  force_header=None, side_loader=None, agg_header=None,
                  flat_pdf_loader=None, physical_key_builder=None,
                  value_normalizer=None, header_canonicalizer=None,
-                 layout_merger=None, discovery_glob=None):
+                 layout_merger=None, discovery_glob=None,
+                 flat_xlsx_loader=None, schema_from_sides=None):
         self.key = key                        # "ramp_summary" | "ramp_detail" | …
         self.REPORT_NAME = report_name
         self.subdir = subdir
@@ -1048,6 +1053,17 @@ class EnvCompare:
         # the alias guard + provenance census must discover the same members the
         # loader parses. None keeps the derived default.
         self.discovery_glob = discovery_glob
+        # v0.58.2 (opt-in): a flat per-route XLSX loader
+        # (folder, label, events) -> LoadedSide used instead of
+        # _load_xlsx_side. The Clean Road Excel editions read every export
+        # layout they know onto the full header with it, and claim the columns
+        # a side's layout doesn't carry.
+        self.flat_xlsx_loader = flat_xlsx_loader
+        # v0.58.2 (opt-in): callable(schema, loaded sides) -> schema, the
+        # report's last word once every side is loaded (two here, three in the
+        # three-day comparison). The Clean Road editions show a column a side's
+        # layout doesn't carry as context, never counted. None changes nothing.
+        self.schema_from_sides = schema_from_sides
 
     def suggest_name(self, dir_a, dir_b):
         la, lb = _side_labels(Path(dir_a), Path(dir_b))
@@ -1136,6 +1152,9 @@ class EnvCompare:
         if self.flat_pdf_loader is not None:  # flat, PDF-sourced
             return lambda d, lab, ev: _coerce_loaded_side(
                 self.flat_pdf_loader(d, lab, ev))
+        if self.flat_xlsx_loader is not None:  # flat XLSX, the report's own reader
+            return lambda d, lab, ev: _coerce_loaded_side(
+                self.flat_xlsx_loader(d, lab, ev))
         return lambda d, lab, ev: _coerce_loaded_side(_load_xlsx_side(
             d, lab, self.subdir, self.sheet_name, self.REPORT_NAME, ev,
             expected_header=self.expected_header,
@@ -1375,6 +1394,8 @@ class EnvCompare:
             # HF-04: the layout merger's schema extras (the mixed pair's
             # context columns + its Notes sheet); inert on every other path.
             sc = replace(sc, **layout_extras)
+        if self.schema_from_sides is not None:
+            sc = self.schema_from_sides(sc, (loaded_a, loaded_b))
         # Default provenance: both sides are per-route TSMIS exports, so name the
         # source file each row came from (from the route prepended at column 0).
         sc = _compose_source_files(sc, self.subdir, rows_a, rows_b, la, lb)
