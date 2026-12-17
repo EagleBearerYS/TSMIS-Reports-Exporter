@@ -3,6 +3,40 @@
 All notable changes to TSMIS Reports Exporter, newest first. Each GitHub
 release shows only its own section (see `build/gen_release_notes.py`).
 
+## v0.58.1 — 2026-12-17
+
+Clean Road PDF comparisons work again with exports from 2026-12-16 on. The site now ends
+every Clean Road print with a "Generated on" line, and the app stopped on it.
+
+**After updating**
+
+Build the Clean Road (PDF) cells that failed again. The prints already saved read now, so
+nothing needs exporting again. As after any update, cells built by an older version read
+out of date until they are built again.
+
+**Fixed**
+
+- **The "Generated on" line no longer fails a print.** Since the 2026-12-16 export, each
+  Clean Road print ends with a line such as "Generated on 12/16/2026, 9:13:25 PM", under
+  the table or alone on the last page. The app took it for text outside the table and
+  refused the print, so every PDF comparison with those prints failed. It is skipped now;
+  it is not a record. On the work PC's 2026-12-15 and 2026-12-16 Highway exports all 502
+  prints read and match the Excel edition on every printed cell, and the 2026-12-15 vs
+  2026-12-16 comparison builds again.
+- **A blank last page no longer fails a print.** Route 099's 2026-12-15 Highway print ends
+  with a page of table lines and no text; it is skipped now.
+- A print that changes in any other way still fails loudly, so a new layout is never read
+  wrong.
+
+**Still open**
+
+- **The site removed columns from Clean Road Highway on 2026-12-15.** Median Eff Date,
+  Functional Class Code and Break Desc are in neither edition any more, and the Excel file
+  also dropped 15 columns that were always empty (74 columns are now 56). The app still
+  expects the 74, so Clean Road Highway (Excel) comparisons with these exports stop with
+  "column layout differs". PDF comparisons of the new prints against older exports or TSN
+  count the three columns as differences wherever the other side has a value.
+
 ## v0.58.0 — 2026-12-11
 
 Clean Road Highway (PDF) comparisons between two export days come with evidence images

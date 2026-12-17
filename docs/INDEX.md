@@ -12,7 +12,15 @@ touching.
 
 ## Current status and work
 
-**Current release: v0.58.0 (2026-12-11)** — **Clean Road Highway (PDF) has evidence
+**Current release: v0.58.1 (2026-12-17)** — **Clean Road prints from the 2026-12-16
+export on read again.** The site now ends every print with `Generated on <date>, <time>`,
+under the table (past its right edge) or alone on the last page; `clean_road_print` skips
+exactly that line at the end, and a last page with no text, and still refuses anything
+else outside the columns ([reports.md](reports.md), Clean Road). Open: the same site change
+removed three Clean Road Highway columns from both editions and 15 always-empty ones from
+the Excel file (74 → 56), which the Excel readers still refuse ([roadmap.md](roadmap.md)).
+
+v0.58.0 (2026-12-11): **Clean Road Highway (PDF) has evidence
 images between two export days**: the vs Baseline Matrix by day and the Everything
 matrix between environments (`evidence_clean_highway`). The print's 1.4–3.1 pt text needs
 close-ups, so the adapter plans windows and row bands (`env_zoom`) that the engine checks
