@@ -30,6 +30,14 @@ rows reads back cell-for-cell equal to the Excel export, except where the
 Excel keeps a run of spaces the HTML print collapses (the Ramp Detail print
 class) or a literal `_x000d_` escape the print omits.
 
+Since the 2026-12-16 export the site ends every print with one line of its own on
+the LAST page, "Generated on 12/16/2026, 9:13:25 PM", right-aligned under the table
+(so its tail prints past the table's right edge) or alone on a page of its own when
+the table fills the last one. That exact line at that place is not a record and is
+skipped; so is a last page with no text at all (route 099's 2026-12-15 print ends
+with one, table lines only). The line anywhere else still refuses the file, as does
+any other text outside the columns or a text-less page before the last.
+
 `read_print(..., geometry=True)` also returns WHERE each record printed (its
 page, its line's top and bottom, each cell's glyph extent, the page's column
 ranges and header band) — the visual-evidence crops locate a record through
@@ -60,6 +68,13 @@ _CELL_MIN_H, _CELL_MAX_H, _CELL_MAX_W = 1.0, 60.0, 400.0
 _FRAME_MIN_W = 400.0
 _COVER_ROUTE_RE = re.compile(r"LOCATION CRITERIA:\s*ROUTE\s+([0-9A-Z]+)", re.I)
 _WS_RE = re.compile(r"\s+")
+# The print's own closing line (see the docstring), as every 2026-12-16 print has it.
+_STAMP_RE = re.compile(r"Generated on \d{1,2}/\d{1,2}/\d{4}, \d{1,2}:\d{2}:\d{2} [AP]M")
+# pdfium's text for a '-' it takes for a line-end hyphenation (FPDFText_IsHyphen).
+# It does that to a cell's '-' on a page that mixes the closing line's larger type
+# with the table's ("F- Direct or Semi-Direct" came back with U+FFFE for both '-',
+# on such pages only); U+FFFE is a noncharacter, never the print's own text.
+_HYPHEN_MARK = "\ufffe"
 
 # pdfium is not thread-safe; the app runs one consolidation at a time, but the
 # reader is cheap to serialize so two callers can never interleave inside it.
@@ -101,6 +116,8 @@ def _page_parts(page):
                 continue          # spaces are re-derived from the gaps
             if pdfium_c.FPDFText_IsGenerated(tp.raw, i):
                 continue
+            if ch == _HYPHEN_MARK:
+                ch = "-"
             left, bottom, right, top = tp.get_charbox(i, loose=True)
             glyphs.append((ch, left, right, height - top, height - bottom,
                            pdfium_c.FPDFText_GetFontSize(tp.raw, i)))
@@ -137,6 +154,12 @@ def _text(glyphs):
         parts.append(g[0])
         prev = g
     return _WS_RE.sub(" ", "".join(parts)).strip()
+
+
+def _is_stamp(line):
+    """Whether one text line is exactly the print's closing 'Generated on' line
+    (about 32 glyphs; a record line is longer, so most never get joined here)."""
+    return len(line) <= 48 and _STAMP_RE.fullmatch(_text(line)) is not None
 
 
 def _cover_route(page):
@@ -182,8 +205,11 @@ def read_print(path, spec, *, geometry=False):
     """Read one Clean Road print (`spec` = a `clean_road_columns` spec).
     Returns a PrintRead; raises ValueError on anything that isn't the censused
     layout (no table, an unknown or repeated column, a header that changes
-    between pages, a glyph outside every column). `geometry=True` adds where
-    each record printed (see PrintRead) without changing what is read."""
+    between pages, a glyph outside every column, a page with no text, the
+    closing 'Generated on' line anywhere but at the end). The closing line at
+    the end and a last page with no text are skipped (see the docstring).
+    `geometry=True` adds where each record printed (see PrintRead) without
+    changing what is read."""
     if not _DEPS_OK:
         raise ValueError("Required components are missing (pypdfium2).")
     name = str(path).replace("\\", "/").rsplit("/", 1)[-1]
@@ -199,6 +225,7 @@ def read_print(path, spec, *, geometry=False):
                 raise ValueError(f"{name}: no data pages (a cover page only)")
             route_claim = _cover_route(pdf[0])
             for page_no in range(2, pages + 1):
+                last = page_no == pages
                 page = pdf[page_no - 1]
                 try:
                     glyphs, rects = _page_parts(page)
@@ -206,9 +233,15 @@ def read_print(path, spec, *, geometry=False):
                 finally:
                     page.close()
                 if not glyphs:
+                    if last and layout is not None:
+                        continue
                     raise ValueError(f"{name}: page {page_no} carries no text")
                 size = statistics.median(g[5] for g in glyphs) or 1.0
                 tol = ROW_TOLERANCE_EM * size
+                if last and layout is not None:
+                    alone = _lines(glyphs, tol)
+                    if len(alone) == 1 and _is_stamp(alone[0]):
+                        continue
                 edges, keys, band, head_top = _header(rects, glyphs, tol, by_label,
                                                       page_no, name)
                 if len(set(keys)) != len(keys):
@@ -221,8 +254,14 @@ def read_print(path, spec, *, geometry=False):
                              "size": size, "edges": tuple(edges), "keys": tuple(keys),
                              "header": (head_top, band)} if geometry else None)
                 starts = [e[0] for e in edges]
-                body = [g for g in glyphs if (g[3] + g[4]) / 2 >= band]
-                for line in _lines(body, tol):
+                body = _lines([g for g in glyphs if (g[3] + g[4]) / 2 >= band], tol)
+                if last and body and _is_stamp(body[-1]):
+                    body = body[:-1]
+                for line in body:
+                    if _is_stamp(line):
+                        raise ValueError(
+                            f"{name}: page {page_no} prints the 'Generated on' line "
+                            "before the end of the print — not the censused layout")
                     cells = [[] for _ in edges]
                     for g in line:
                         xm = (g[1] + g[2]) / 2

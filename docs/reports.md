@@ -551,7 +551,12 @@ route / county / postmile columns.
   the sourced columns are printed, so the unsourced ones come back blank — exactly
   what the Excel edition holds. It REFUSES a print whose header differs between
   pages, a label it does not know, or text outside every column, so a layout change
-  fails loudly instead of shifting values.
+  fails loudly instead of shifting values. Two things at the very END of a print
+  are not records and are skipped (v0.58.1): the site's closing line, `Generated on
+  12/16/2026, 9:13:25 PM` (every print since the 2026-12-16 export ends with it,
+  right-aligned past the table, or alone on the last page), and a last page with no
+  text (route 099's 12-15 print). The same line anywhere else, any other line in its
+  place, or an empty page before the last still refuses.
 - **vs TSN** (`compare_clean_road_tsn`) compares each edition against the TSN
   extract of the same name — `CA HIGHWAYS` (09/08/2025), `CA INTERSECTIONS`
   (09/03/2025), `CA RAMPS` (09/08/2025) — which the TSN library normalizes once
