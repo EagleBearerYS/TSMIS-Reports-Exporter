@@ -1087,6 +1087,9 @@ def run_files_compare(schema, tsmis_path, tsn_path, out_path, *, banner, has_rou
         pickers "TSMIS (PDF)" / "TSMIS (Excel)").
       * `has_route=None` — the route-ness is DYNAMIC (per-route vs consolidated
         inputs); the loader then returns `(rows_a, rows_b, warnings, has_route)`.
+      * `schema` may be a zero-argument callable, called once the loader has
+        read both files — for a comparison whose columns depend on what it
+        read (a Clean Road file in a later layout greys the columns it lacks).
 
     Returns a `ConsolidateResult`, the same contract the GUI/console drive
     identically."""
@@ -1151,6 +1154,8 @@ def run_files_compare(schema, tsmis_path, tsn_path, out_path, *, banner, has_rou
         rows_t, rows_n, warnings, has_route = loaded
     else:
         rows_t, rows_n, warnings = loaded
+    if callable(schema):
+        schema = schema()
 
     # A selected consolidated workbook can be structurally readable while its
     # producer explicitly reported incomplete coverage. Preserve that truth in

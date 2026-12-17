@@ -31,6 +31,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import clean_highway_columns as chc
+import clean_road_columns as crc
 import clean_road_layers as crl
 import compare_clean_highway_arcgis as cha
 import compare_clean_intersection_arcgis as cia
@@ -247,28 +248,36 @@ class _Report:
             return cha._BASE_SCHEMA
         return self._arcgis._COMPARE._schema
 
-    def counted(self, pdf):
+    def counted(self, pdf, absent=()):
+        """The columns compared three ways: every column both two-sided
+        comparisons count, less the ones the export's layout doesn't carry."""
         sc_tsn, sc_arc = self.pair_schemas(pdf)
         return frozenset(c for c in self.spec.header
                          if c != self.spec.pm_col
                          and c not in set(sc_tsn.context_fields)
-                         and c not in set(sc_arc.context_fields))
+                         and c not in set(sc_arc.context_fields)
+                         and c not in set(absent))
 
-    def schema(self, pdf):
+    def schema(self, pdf, absent=()):
         sc_tsn, sc_arc = self.pair_schemas(pdf)
         return three_way.ThreeWaySchema(
             report_name=self.label, noun=self.spec.noun,
             noun_plural=self.spec.noun_plural, header=tuple(self.spec.header),
             key_field=self.spec.header.index(self.spec.pm_col),
-            counted=self.counted(pdf), pair_tsn=sc_tsn, pair_arcgis=sc_arc,
+            counted=self.counted(pdf, absent), pair_tsn=sc_tsn, pair_arcgis=sc_arc,
             trace=self.trace, locate=self.locate, key_label="Location",
             unavailable_token=self.token, text_columns=tuple(self.profile.text))
 
-    def load(self, export_path, tsn_path, build_path):
+    def load(self, export_path, tsn_path, build_path, found=None):
         """(rows TSMIS, rows TSN, rows ArcGIS, pdf) — each through its own role
-        gate and the one projection, then the same-source render rule."""
+        gate and the one projection, then the same-source render rule.
+        `found["absent"]` receives the columns the export's layout doesn't
+        carry."""
         pdf = _is_print(export_path)
-        rows_m = crt.load_site(export_path, self.profile, pdf=pdf, collapse=pdf)
+        rows_m, absent = crt.load_site(export_path, self.profile, pdf=pdf,
+                                       collapse=pdf)
+        if found is not None:
+            found["absent"] = absent
         rows_n = crt.load_tsn(tsn_path, self.profile, collapse=pdf)
         rows_a = self._load_build(build_path, pdf, rows_m)
         return (ctc.same_source_render_rows(rows_m),
@@ -292,7 +301,8 @@ class _Report:
                      type(e).__name__, e)
             return {}
 
-    def meta(self, export_path, tsn_path, build_path, rows_n, pdf, counted):
+    def meta(self, export_path, tsn_path, build_path, rows_n, pdf, counted,
+             absent=()):
         facts = self._facts(build_path)
         day = _export_day(export_path) or "an unrecorded day"
         asof = facts.get("asof") or ""
@@ -316,10 +326,10 @@ class _Report:
                 "layers on the export day (ArcGIS ▸ Layers), rebuild the report "
                 "(ArcGIS ▸ ArcGIS reports) and compare again.")
         return {"inputs": inputs, "warnings": tuple(warnings),
-                "notes": self._notes(day, asof, tsn_day, pdf, counted),
+                "notes": self._notes(day, asof, tsn_day, pdf, counted, absent),
                 "layer_index": _layer_index(facts.get("layer_library"))}
 
-    def _notes(self, day, asof, tsn_day, pdf, counted):
+    def _notes(self, day, asof, tsn_day, pdf, counted, absent=()):
         spec = self.spec
         shown = [c for c in spec.header if c not in counted and c != spec.pm_col]
         return (
@@ -363,6 +373,7 @@ class _Report:
                else "RAM_DESIGN_DESC is counted in the Reports-vs-ArcGIS comparison "
                "(TSN words its codes its own way). " if self.key == "clean_ramp"
                else "the two offset columns are each system's own cumulative. "),
+        ) + ((crc.absent_note(spec, absent),) if absent else ()) + (
             "A grid cell leads with the TSMIS value, then the source that "
             "disagrees: '3 ≠ 2 (TSN & ArcGIS)' (report differs), '3 (TSN: 2)' "
             "(TSN differs), '3 (ArcGIS: 1)' (ArcGIS differs), '3 ≠ TSN 2 ≠ ArcGIS "
@@ -396,16 +407,20 @@ class _Report:
         events.on_log(f"  ArcGIS: {build_path}")
         events.on_log("=" * 60)
         try:
-            rows_m, rows_n, rows_a, pdf = self.load(export_path, tsn_path, build_path)
+            found = {}
+            rows_m, rows_n, rows_a, pdf = self.load(export_path, tsn_path,
+                                                    build_path, found)
             notes, completion, _sk, _f, _failures = ctc._merge_input_outcomes(
                 tuple(zip(three_way.SIDES, (export_path, tsn_path, build_path))), None)
         except ValueError as e:
             return ConsolidateResult(status="error", message=str(e))
-        counted = self.counted(pdf)
-        meta = self.meta(export_path, tsn_path, build_path, rows_n, pdf, counted)
+        absent = found.get("absent", ())
+        counted = self.counted(pdf, absent)
+        meta = self.meta(export_path, tsn_path, build_path, rows_n, pdf, counted,
+                         absent)
         if completion == outcome.PARTIAL:
             meta["partial_reasons"] = tuple(notes or ())
-        return three_way.run(self.schema(pdf), rows_m, rows_n, rows_a, out_path,
+        return three_way.run(self.schema(pdf, absent), rows_m, rows_n, rows_a, out_path,
                              meta=meta, events=events, commit_guard=commit_guard,
                              input_completion=completion)
 

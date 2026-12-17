@@ -27,6 +27,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import arcgis_clean_road_build as acb
+import clean_road_columns as crc
 import clean_road_sources as crs
 import compare_clean_road_tsn as crt
 import compare_tsn_common as ctc
@@ -95,7 +96,9 @@ class CleanRoadArcgisCompare:
         return [crt._row(self._profile, vals, "site", hint, collapse=collapse)
                 for vals in acb.read_rows(path, self._spec)]
 
-    def _load_pair(self, build_path, export_path):
+    def _load_pair(self, build_path, export_path, found=None):
+        """Both sides; `found["absent"]` receives the columns the export's
+        layout doesn't carry."""
         if acb.is_build(export_path, self._spec) \
                 or acb.is_build(export_path, self._profile.spec):
             raise ValueError(
@@ -104,13 +107,16 @@ class CleanRoadArcgisCompare:
                 f"{self._spec.label} export of the day to compare against.")
         pdf = _is_print(export_path)
         rows_a = self._load_build(build_path, collapse=pdf)
-        rows_b = crt.load_site(export_path, self._profile, pdf=pdf, collapse=pdf)
+        rows_b, absent = crt.load_site(export_path, self._profile, pdf=pdf,
+                                       collapse=pdf)
+        if found is not None:
+            found["absent"] = absent
         return (crt.rows_as_written(self._profile, ctc.same_source_render_rows(rows_a)),
                 crt.rows_as_written(self._profile, ctc.same_source_render_rows(rows_b)),
                 None)
 
     # ---------------------------------------------------------------- notes
-    def _notes_lines(self, build_path, export_path, unplaced):
+    def _notes_lines(self, build_path, export_path, unplaced, absent=()):
         spec = self._spec
         try:
             facts = self._build.report_facts(build_path)
@@ -121,7 +127,7 @@ class CleanRoadArcgisCompare:
         edition = ("print (read back from its PDF)" if _is_print(export_path)
                    else "Excel export")
         table = crs.point_table_lines(spec, self._build.PROVENANCE, spec.key,
-                                      self.context)
+                                      crt.absent_context(spec, self.context, absent))
         return (
             f"Side A ({SIDE_A}) is OUR {spec.label} file, built from the ArcGIS "
             f"layer library as of {facts.get('asof') or '(unknown)'} (layers "
@@ -166,7 +172,7 @@ class CleanRoadArcgisCompare:
                " " + (getattr(self._build, "ID_NOTE", "")
                       or "INX_CONNECTION_ID is the layer's INTERSECTION_ID on "
                          "both sides, so it counts.")),
-        ) + tuple(unplaced) + (
+        ) + ((crc.absent_note(spec, absent),) if absent else ()) + tuple(unplaced) + (
             getattr(self._build, "TABLE_NOTE", "")
             or "Where each column comes from in the build (# = the number the "
                "vendor's list gives the layer):",
@@ -182,7 +188,7 @@ class CleanRoadArcgisCompare:
         found = {}
 
         def loader(a, b):
-            rows_a, rows_b, extra = self._load_pair(a, b)
+            rows_a, rows_b, extra = self._load_pair(a, b, found)
             found["unplaced"] = crt.unplaced_note_lines(
                 self._spec, rows_a, rows_b, SIDE_A, SIDE_B)
             return rows_a, rows_b, extra
@@ -191,10 +197,22 @@ class CleanRoadArcgisCompare:
             return ctc.make_notes_writer(
                 f"{self.REPORT_NAME}: comparison notes",
                 self._notes_lines(build_path, export_path,
-                                  found.get("unplaced", ())))(wb)
+                                  found.get("unplaced", ()),
+                                  found.get("absent", ())))(wb)
+
+        def schema():
+            # Built once the files are read: a column the export's layout
+            # doesn't carry is context — shown greyed, never counted.
+            sc = replace(self._schema, legend_writer=notes)
+            absent = found.get("absent", ())
+            if absent:
+                sc = replace(sc, context_fields=crt.absent_context(
+                    self._spec, sc.context_fields, absent),
+                    context_header_fill="808080")
+            return sc
 
         return ctc.run_files_compare(
-            replace(self._schema, legend_writer=notes), build_path, export_path,
+            schema, build_path, export_path,
             out_path,
             banner=f"{self._spec.label} Comparison — {SIDE_A} vs {SIDE_B}",
             has_route=True, loader=loader, deps_ok=crt._DEPS_OK,

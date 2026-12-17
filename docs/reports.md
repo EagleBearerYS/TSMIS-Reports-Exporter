@@ -557,6 +557,21 @@ route / county / postmile columns.
   right-aligned past the table, or alone on the last page), and a last page with no
   text (route 099's 12-15 print). The same line anywhere else, any other line in its
   place, or an empty page before the last still refuses.
+- **Later layouts (v0.58.2).** From the 2026-12-15 export the site's Clean Road
+  Highway Excel file carries 56 of the 74 columns: Median Eff Date, Functional Class
+  Code and Break Desc are gone from both editions (the print shows 49 columns, not
+  52), and 15 always-blank columns left the Excel file too (the other seven unsourced
+  ones stay, still blank; the 56 keep the old order). `clean_road_columns` lists each
+  later layout by its first export day and the columns it no longer carries
+  (`later_layouts`). Every reader accepts exactly those headers, reads them onto the
+  full header with a missing column blank, and refuses any other. A print's printed
+  columns pick its layout (a census found every 12-15 and 12-16 Highway print in the
+  new one and every 11-03 and 10-02 print of all three reports in the full one), and
+  its route workbook is written in that layout; a print matching no layout is
+  refused. In every comparison where a file lacks a column (between days or
+  environments, three days, PDF vs Excel, vs TSN, vs ArcGIS, the three-way), that
+  column is context: shown with a grey header, never counted, and named on the Notes
+  sheet. Two 74-column files compare exactly as before.
 - **vs TSN** (`compare_clean_road_tsn`) compares each edition against the TSN
   extract of the same name — `CA HIGHWAYS` (09/08/2025), `CA INTERSECTIONS`
   (09/03/2025), `CA RAMPS` (09/08/2025) — which the TSN library normalizes once

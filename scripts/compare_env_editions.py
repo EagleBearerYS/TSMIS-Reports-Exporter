@@ -23,6 +23,7 @@ catalog references these instances like any other EnvCompare. Console-free.
 import logging
 import shutil
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import clean_road_columns as crc
@@ -214,14 +215,67 @@ def _clean_road_pdf_side(spec, module):
                 raise ValueError(res.message or f"Could not read the {spec.label} prints.")
             loaded = ce._load_xlsx_side(conv, label, "_perroute_", spec.sheet,
                                         f"{spec.label} (PDF)", events,
-                                        expected_header=list(spec.header))
-            return ce._pdf_loaded_side(res, loaded, label=label,
+                                        expected_headers=_clean_road_layouts(spec))
+            rows, header, skipped, absent = _clean_road_full(spec, loaded)
+            side = ce._pdf_loaded_side(res, (rows, header, skipped), label=label,
                                        report_name=f"{spec.label} (PDF)",
                                        source_pdf_count=len(pdfs))
+            return _with_layout_claim(spec, side, absent)
         finally:
             shutil.rmtree(conv, ignore_errors=True)
             shutil.rmtree(combined_dir, ignore_errors=True)
     return load
+
+
+def _clean_road_layouts(spec):
+    """Every Excel header `spec` has had: a side's files must be one of them."""
+    return [list(cols) for _name, cols, _absent in crc.excel_layouts(spec)]
+
+
+def _clean_road_full(spec, loaded):
+    """One side read in a known layout -> (its rows on the full header, the
+    full header, the skipped files, the columns its layout doesn't carry)."""
+    rows, header, skipped = loaded
+    absent = crc.absent_columns(spec, header)
+    if absent is None:
+        raise ValueError(f"The {spec.label} files are not in a column layout "
+                         "this version knows — re-export them.")
+    if not absent:
+        return rows, header, skipped, ()
+    proj = crc.projection(spec, header)
+    return ([[r[0]] + crc.project(proj, r[1:]) for r in rows], list(spec.header),
+            skipped, absent)
+
+
+def _with_layout_claim(spec, side, absent):
+    """The side, claiming the columns its export layout doesn't carry (a side
+    in the full layout claims nothing, as before)."""
+    if not absent:
+        return side
+    claims = dict(side.raw_identity_claims)
+    claims["export_layout"] = {"absent_columns": list(absent),
+                               "note": crc.absent_note(spec, absent)}
+    return replace(side, raw_identity_claims=claims)
+
+
+def _clean_road_excel_side(spec):
+    def load(folder, label, events):
+        rows, header, skipped, absent = _clean_road_full(spec, ce._load_xlsx_side(
+            folder, label, spec.key, spec.sheet, spec.label, events,
+            expected_headers=_clean_road_layouts(spec)))
+        return _with_layout_claim(spec, ce._coerce_loaded_side(
+            (rows, header, skipped)), absent)
+    return load
+
+
+def _clean_road_notes(spec, report_name, absent=()):
+    context = tuple(c for c in spec.header if c.endswith("_EXTRACT_DATE"))
+    first = (f"CONTEXT, shown and never counted: {', '.join(context)} — the day the "
+             "site made the file, so two pulls made on different days differ there "
+             "on every row.")
+    lines = ((first, crc.absent_note(spec, absent), "Every other column is compared.")
+             if absent else (first + " Every other column is compared.",))
+    return ctc.make_notes_writer(f"{report_name}: comparison notes", lines)
 
 
 def _clean_road_schema(spec, report_name):
@@ -233,18 +287,37 @@ def _clean_road_schema(spec, report_name):
         report_name=report_name, header=list(spec.header),
         id_noun=spec.noun, id_noun_plural=spec.noun_plural,
         context_fields=context, context_header_fill="808080" if context else "",
-        legend_writer=ctc.make_notes_writer(f"{report_name}: comparison notes", (
-            f"CONTEXT, shown and never counted: {', '.join(context)} — the day the "
-            "site made the file, so two pulls made on different days differ there "
-            "on every row. Every other column is compared.",)))
+        legend_writer=_clean_road_notes(spec, report_name))
+
+
+def _clean_road_schema_from_sides(spec, report_name):
+    """A column a side's export layout doesn't carry (Clean Road Highway from
+    2026-12-15) can't be compared: it joins the context — shown greyed, never
+    counted — and the Notes name it. Two sides in the full layout keep the
+    schema exactly as it was."""
+    def schema_from_sides(sc, sides):
+        gone = set()
+        for side in sides:
+            claim = side.raw_identity_claims.get("export_layout") or {}
+            gone.update(claim.get("absent_columns") or ())
+        if not gone:
+            return sc
+        shown = set(sc.context_fields) | gone
+        return replace(
+            sc, context_fields=tuple(c for c in sc.header if c in shown),
+            context_header_fill="808080",
+            legend_writer=_clean_road_notes(
+                spec, report_name, tuple(c for c in spec.header if c in gone)))
+    return schema_from_sides
 
 
 def _clean_road_excel(spec):
     return ce.EnvCompare(
         spec.key, spec.label, spec.key, sheet_name=spec.sheet,
-        expected_header=list(spec.header), key_col=spec.pm_col,
+        key_col=spec.pm_col, flat_xlsx_loader=_clean_road_excel_side(spec),
         physical_key_builder=_clean_road_keys(spec),
-        base_schema=_clean_road_schema(spec, spec.label))
+        base_schema=_clean_road_schema(spec, spec.label),
+        schema_from_sides=_clean_road_schema_from_sides(spec, spec.label))
 
 
 def _clean_road_pdf(spec, module):
@@ -252,7 +325,8 @@ def _clean_road_pdf(spec, module):
         spec.pdf_key, f"{spec.label} (PDF)", spec.pdf_key, sheet_name=spec.sheet,
         key_col=spec.pm_col, flat_pdf_loader=_clean_road_pdf_side(spec, module),
         physical_key_builder=_clean_road_keys(spec),
-        base_schema=_clean_road_schema(spec, f"{spec.label} (PDF)"))
+        base_schema=_clean_road_schema(spec, f"{spec.label} (PDF)"),
+        schema_from_sides=_clean_road_schema_from_sides(spec, f"{spec.label} (PDF)"))
 
 
 CLEAN_HIGHWAY = _clean_road_excel(crc.HIGHWAY)

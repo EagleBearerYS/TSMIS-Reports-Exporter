@@ -16,12 +16,23 @@ reader and the comparisons can't drift apart:
     capture) — present in the Excel and always blank there, never printed;
   * how the print labels a column (`printed_label`, the site's own `hdrHtml`
     rule), so the print reader maps every printed column back to its key and a
-    print with an unknown column refuses instead of guessing.
+    print with an unknown column refuses instead of guessing;
+  * the later layouts the site moved to (`excel_layouts`): from the 2026-12-15
+    export the Clean Road Highway file no longer carries eighteen columns —
+    THY_MEDIAN_EFF_DATE, THY_FUNCTIONAL_CLASS_CODE and THY_BREAK_DESC, which
+    held values, and fifteen the site always left blank — and its print no
+    longer prints the three. Every reader takes each known layout onto the
+    full header (a column the file lacks reads blank) and every comparison
+    shows such a column greyed and never counts it (`absent_note`).
 
 Censused on the owner's statewide 2026-10-02 SSOR-prod pull
 (`ground-truth/All Reports 10.2`): 252 / 217 / 126 routes, one header per
 report in every file, 51,735 / 16,461 / 15,214 rows, and the unsourced sets
-below blank on every row. Kept import-light (no openpyxl / PDF libraries).
+below blank on every row. The Highway layout of 2026-12-15 on the 12-15 and
+12-16 ars-prod pulls (`ground-truth/Clean Road 12.15 + 12.16`): 251 routes
+each, the 56-column header in every Excel file, and every print printing
+exactly its 49 sourced columns. Kept import-light (no openpyxl / PDF
+libraries).
 """
 from dataclasses import dataclass
 
@@ -88,6 +99,18 @@ _RAMP_UNSOURCED = (
     "RAM_UPDATE_DATE", "RAM_CONNECTION_ID",
 )
 
+# The columns the Clean Road Highway file stopped carrying with the 2026-12-15
+# export (in the header's order): three it filled and fifteen unsourced ones.
+# The other seven unsourced columns stay, blank as before.
+HIGHWAY_REMOVED_2026_12_15 = (
+    "THY_ID", "THY_ELEMENT_ID", "THY_BEGIN_DATE", "THY_END_DATE",
+    "THY_CREATE_DATE", "THY_CREATE_USER_NAME", "THY_MEDIAN_EFF_DATE",
+    "THY_PROFILE_CODE", "THY_ADT_AMT", "THY_CHANGE_PER_MILE_AMT",
+    "THY_FUNCTIONAL_CLASS_CODE", "THY_MAINT_SVC_LVL_CODE", "THY_BREAK_DESC",
+    "THY_FEDERAL_AID_CODE", "THY_FA_ROUTE_PREFIX_CODE", "THY_FA_ROUTE_NAME",
+    "THY_NATIONAL_LANDS_CODE", "THY_SCENIC_FREEWAY_CODE",
+)
+
 
 @dataclass(frozen=True)
 class CleanRoadSpec:
@@ -97,7 +120,9 @@ class CleanRoadSpec:
     are `<key>_route_<ROUTE>.xlsx` / `.pdf`); `sheet` is the Excel file's one
     sheet; `header` its exact columns; `tsn_header` the TSN extract's exact
     columns (a strict suffix of `header` for Ramp, equal otherwise). The
-    location columns name the record's physical identity on both sides."""
+    location columns name the record's physical identity on both sides.
+    `later_layouts` lists the site's later Excel layouts as (the first export
+    day it appeared, the columns of `header` it no longer carries)."""
     key: str
     pdf_key: str
     label: str
@@ -117,6 +142,7 @@ class CleanRoadSpec:
     pm_col: str
     pm_suffix_col: str
     odometer_col: str = ""      # the record's odometer column, "" where it has none
+    later_layouts: tuple = ()
 
     @property
     def site_only(self):
@@ -134,7 +160,8 @@ HIGHWAY = CleanRoadSpec(
     route_col="THY_ROUTE_NAME", suffix_col="THY_ROUTE_SUFFIX_CODE",
     county_col="THY_COUNTY_CODE", pm_prefix_col="THY_PM_PREFIX_CODE",
     pm_col="THY_BEGIN_PM_AMT", pm_suffix_col="THY_PM_SUFFIX_CODE",
-    odometer_col="THY_BEGIN_OFFSET_AMT")
+    odometer_col="THY_BEGIN_OFFSET_AMT",
+    later_layouts=(("2026-12-15", HIGHWAY_REMOVED_2026_12_15),))
 
 INTERSECTION = CleanRoadSpec(
     key="clean_intersection", pdf_key="clean_intersection_pdf",
@@ -191,6 +218,80 @@ def printed_columns(spec):
     return {printed_label(c, spec.prefix): c for c in spec.header}
 
 
+def excel_layouts(spec):
+    """Every Excel layout of `spec` the app reads, oldest first, as (name,
+    header, absent): "full" is `spec.header`; a later one is named for the
+    first export day it appeared, keeps the rest of `spec.header` in order and
+    lists the columns it no longer carries."""
+    out = [("full", tuple(spec.header), ())]
+    for since, dropped in spec.later_layouts:
+        out.append((since, tuple(c for c in spec.header if c not in dropped),
+                    tuple(c for c in spec.header if c in dropped)))
+    return tuple(out)
+
+
+def absent_columns(spec, header):
+    """The columns of `spec.header` a file with exactly this header doesn't
+    carry: () for the full layout, the dropped ones for a later layout, None
+    for a header the app doesn't know (the caller refuses the file)."""
+    header = tuple("" if h is None else str(h) for h in header)
+    for _name, cols, absent in excel_layouts(spec):
+        if header == cols:
+            return absent
+    return None
+
+
+def layout_for_printed(spec, printed):
+    """(header, absent) of the Excel layout a print belongs to: the one whose
+    sourced columns are exactly the columns the print printed. None when no
+    known layout matches (the caller refuses the print)."""
+    printed = set(printed)
+    for _name, cols, absent in excel_layouts(spec):
+        if printed == {c for c in cols if c not in spec.unsourced}:
+            return cols, absent
+    return None
+
+
+def projection(spec, header):
+    """For each column of `spec.header`, its index in `header` (a known
+    layout), or None where that layout doesn't carry it."""
+    at = {c: i for i, c in enumerate(header)}
+    return tuple(at.get(c) for c in spec.header)
+
+
+def project(proj, values):
+    """One row through `projection(...)`: the values in `spec.header` order,
+    None for a column the file doesn't carry."""
+    n = len(values)
+    return [values[i] if i is not None and i < n else None for i in proj]
+
+
+def _and(items):
+    items = list(items)
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def absent_note(spec, absent):
+    """The Notes line for a comparison in which a file doesn't carry the
+    columns `absent` (a later layout): what is missing, since when, and that
+    those columns are shown greyed and never counted."""
+    gone = set(absent)
+    absent = [c for c in spec.header if c in gone]
+    since = [day for day, dropped in spec.later_layouts if gone & set(dropped)]
+    filled = [c for c in absent if c not in spec.unsourced]
+    blank = [c for c in absent if c in spec.unsourced]
+    parts = []
+    if filled:
+        parts.append(f"{_and(filled)}, which held values")
+    if blank:
+        parts.append(f"{len(blank)} column{'s' if len(blank) != 1 else ''} it "
+                     f"always left blank ({', '.join(blank)})")
+    return (f"LAYOUT: from the {' / '.join(since) or 'later'} export on, the "
+            f"site's {spec.label} file no longer carries {', or '.join(parts)}. "
+            "At least one file here is in that layout, so those columns can't "
+            "be compared: they are shown greyed and never counted.")
+
+
 for _spec in SPECS:
     assert len(set(_spec.header)) == len(_spec.header), f"{_spec.key}: duplicate column"
     assert set(_spec.unsourced) <= set(_spec.header), f"{_spec.key}: unsourced not in header"
@@ -201,6 +302,17 @@ for _spec in SPECS:
                _spec.pm_prefix_col, _spec.pm_col, _spec.pm_suffix_col):
         assert _c in _spec.tsn_header, f"{_spec.key}: location column {_c} not shared"
     assert not _spec.odometer_col or _spec.odometer_col in _spec.header
+    _cols = [cols for _n, cols, _a in excel_layouts(_spec)]
+    assert len(set(_cols)) == len(_cols), f"{_spec.key}: two layouts share a header"
+    for _since, _dropped in _spec.later_layouts:
+        assert set(_dropped) <= set(_spec.header), f"{_spec.key}: dropped column unknown"
+        for _c in (_spec.route_col, _spec.suffix_col, _spec.county_col,
+                   _spec.pm_prefix_col, _spec.pm_col, _spec.pm_suffix_col,
+                   _spec.odometer_col):
+            assert _c not in _dropped, f"{_spec.key}: {_since} drops location column {_c}"
 assert HIGHWAY.header == tuple(chc.HEADER) and len(HIGHWAY.unsourced) == 22
+assert len(excel_layouts(HIGHWAY)[1][1]) == 56
+assert [c for c in HIGHWAY_REMOVED_2026_12_15 if c not in HIGHWAY.unsourced] == [
+    "THY_MEDIAN_EFF_DATE", "THY_FUNCTIONAL_CLASS_CODE", "THY_BREAK_DESC"]
 assert len(INTERSECTION.header) == 55 and len(INTERSECTION.unsourced) == 10
 assert len(RAMP.header) == 34 and RAMP.site_only == RAMP_SITE_ONLY

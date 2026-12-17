@@ -308,7 +308,7 @@ def test_highway(tmp):
             "005 counts once per row too)",
             got["paired_rows"] == 2 and got["side_a_only_rows"] == 0
             and got["side_b_only_rows"] == 0, got)
-    rows_a = crt.load_site(xl, crt.profile_for("clean_highway"), pdf=False)
+    rows_a, _absent = crt.load_site(xl, crt.profile_for("clean_highway"), pdf=False)
     rows_b = crt.load_tsn(raw, crt.profile_for("clean_highway"))
     h = list(spec.header)
     tf = 1 + h.index("THY_TOLL_FOREST_CODE")
@@ -357,7 +357,7 @@ def test_highway_blank_postmile(tmp):
             "list one-sided",
             got == {"paired_rows": 2, "side_a_only_rows": 1, "side_b_only_rows": 1,
                     "differing_cells": got.get("differing_cells")}, got)
-    rows_a = crt.load_site(xl, crt.profile_for("clean_highway"), pdf=False)
+    rows_a, _absent = crt.load_site(xl, crt.profile_for("clean_highway"), pdf=False)
     key = rows_a[1][1 + list(spec.header).index("THY_BEGIN_PM_AMT")]
     c.check("the unplaced row keys on its odometer under a label no postmile can take",
             crt.is_unplaced(key) and str(key) == "no postmile @ odometer 7.199"
