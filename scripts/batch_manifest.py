@@ -9,9 +9,11 @@ days). The manifest lives under DATA_ROOT — NOT output/ — so "Delete all rep
 Console-free and dependency-light (stdlib json only): importing it never touches
 a browser or openpyxl, so the GUI can read it at startup to offer a resume.
 """
+import hashlib
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 from paths import DATA_ROOT
@@ -97,7 +99,30 @@ def _normalize_reports(data):
             for k in (raw if isinstance(raw, list) else [])]
 
 
-def build(report_keys, combos, fast, workers, auto_consolidate, dest="", created=""):
+def valid_destination(dest):
+    """A batch always targets a local store. Never fall back to dated output.
+
+    Check the spelling without probing the disk at startup. A valid store
+    may be temporarily offline or may not have been created yet.
+    """
+    if (not isinstance(dest, str) or not dest or dest.strip() != dest
+            or dest.replace("/", "\\").startswith("\\\\")
+            or any(ord(c) < 32 for c in dest)):
+        return False
+    folder = Path(dest)
+    if not folder.is_absolute() or ".." in folder.parts:
+        return False
+    if os.name == "nt":
+        if hasattr(os.path, "isreserved"):
+            return not os.path.isreserved(dest)
+        for part in folder.parts[1:]:
+            if (part.endswith((" ", ".")) or any(c in '<>:"|?*' for c in part)
+                    or Path(part).is_reserved()):
+                return False
+    return True
+
+
+def build(report_keys, combos, fast, workers, auto_consolidate, dest, created=""):
     """A fresh manifest (v2): which reports (by stable export-op KEY), which
     (src, env) combos (all 'pending'), the destination folder, and the run
     options. `combos` is an iterable of (src, env) pairs; `dest` is the
@@ -112,7 +137,7 @@ def build(report_keys, combos, fast, workers, auto_consolidate, dest="", created
         "fast": bool(fast),
         "workers": int(workers),
         "auto_consolidate": bool(auto_consolidate),
-        "dest": dest or "",
+        "dest": dest,
         "created": created,
         "steps": [{"src": s, "env": e, "status": "pending"} for (s, e) in combos],
     }
@@ -122,9 +147,40 @@ def save(manifest, path=MANIFEST_PATH):
     """Atomically write the manifest (temp file + os.replace on the same dir)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    data = json.dumps(manifest, indent=2)
+    # Never truncate an existing file at a predictable temporary pathname.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="batch-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except OSError:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def record_progress(manifest, step, promoted, unavailable):
+    """Optional v2 step details. Keep the original selection intact, even
+    when the site disabled both editions of one report. A promotion proof
+    is only a candidate for reuse until the worker rechecks it on disk.
+    Older readers can still retry the whole pending environment safely."""
+    step["promoted"] = dict(promoted)
+    step["unavailable"] = [key for key in manifest["reports"]
+                           if key in unavailable and key not in promoted]
+    save(manifest)
+
+
+def pending_reports(manifest, step):
+    """Last saved progress for the banner. Never authorize reuse from it."""
+    if step["status"] == "done":
+        return []
+    return [key for key in manifest["reports"] if key not in step.get("promoted", {})]
+
+
+def revision(manifest):
+    """Bind a replace/discard confirmation to the exact saved batch."""
+    encoded = json.dumps(manifest, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _valid_step(step):
@@ -148,6 +204,7 @@ def load(path=MANIFEST_PATH):
         return None
     if (not isinstance(data, dict)
             or data.get("version") not in _SUPPORTED_VERSIONS
+            or not valid_destination(data.get("dest"))
             or not isinstance(data.get("steps"), list)
             or not all(_valid_step(step) for step in data["steps"])):
         log.warning("batch manifest shape/version unexpected — ignoring")
@@ -158,6 +215,16 @@ def load(path=MANIFEST_PATH):
     # correctly and is upgraded forward exactly once (F7 / §C.5).
     data["reports"] = _normalize_reports(data)
     data["version"] = _VERSION
+    for step in data["steps"]:
+        # Bad optional progress can only cost a retry. Never change or
+        # silently narrow the selected reports, including poisoned v1 keys.
+        saved = step.get("promoted", {})
+        unavailable = step.get("unavailable", [])
+        if (not isinstance(saved, dict) or not all(isinstance(v, str) for v in saved.values())
+                or not isinstance(unavailable, list)
+                or not all(isinstance(k, str) for k in unavailable)):
+            log.warning("batch report progress unreadable — rechecking this environment")
+            step.update(status="pending", promoted={}, unavailable=[])
     return data
 
 

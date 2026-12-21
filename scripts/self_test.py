@@ -436,7 +436,7 @@ def _exercise(tmp, emit):
     watchdog.daemon = True
     watchdog.start()
     try:
-        webview.start(gui="edgechromium")
+        webview.start(gui="edgechromium", server=gui_api.PageServer)
     except Exception as e:
         emit(f"gui: window skipped, environment can't start WebView2 "
              f"({type(e).__name__}: {e})")

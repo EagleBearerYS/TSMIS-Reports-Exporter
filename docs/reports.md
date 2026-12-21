@@ -1,6 +1,13 @@
 ﻿# Reports
 
-What this doc covers: the full TSMIS report catalog (**fifteen** exportable types — incl. the six print editions (Ramp Detail / Highway Sequence / Highway Log / Intersection Summary / Intersection Detail / Highway Detail) and Ramp Summary's Excel sibling — plus the greyed **Route History** placeholder), the **[capability matrix](#capability-matrix--what-the-app-can-do-with-each-report)** (what the app can do with each report today), each report's per-export behavior (`ReportSpec`, save strategy, empty/ready detection), why the site greys reports out (`cs-disabled`), the **[integration ladder](#the-integration-ladder--every-touchpoint-when-a-report-levels-up)** (every touchpoint when a report gains a tier), and the three "add a new X" recipes (report type, consolidator, comparison).
+**11 reports have both Excel and PDF editions, for 22 active exports.** Route History
+is a disabled placeholder. The [capability matrix](#capability-matrix--what-the-app-can-do-with-each-report)
+lists the formats and stable keys. [Comparison coverage](comparison-coverage.md)
+shows the available matrices, evidence and remaining code by report.
+
+This guide also covers `ReportSpec`, save strategies, empty and ready detection,
+site-disabled reports (`cs-disabled`), the [integration steps](#the-integration-ladder--every-touchpoint-when-a-report-levels-up)
+and recipes for adding a report, consolidator or comparison.
 
 Deep Highway Log internals live under [highway_log/](highway_log/columns.md) -- the corrected 31-column labels in [highway_log/columns.md](highway_log/columns.md), PDF/TSN parsing in [highway_log/pdf-and-tsn-parsing.md](highway_log/pdf-and-tsn-parsing.md), and the PDF-vs-Excel/TSN study in [highway_log/comparison-study.md](highway_log/comparison-study.md). The comparison workbook engine is owned by [comparison-engine.md](comparison-engine.md).
 
@@ -34,26 +41,26 @@ The catalog (`scripts/report_catalog.py`) is the single source of truth for repo
 
 ## Capability matrix — what the app can do with each report
 
-The at-a-glance status of every export type across the app's capability tiers, as of
-**v0.48.0**. Derived from `report_catalog.py` (EXPORT / CONSOLIDATE / COMPARE / TSN) +
-`visual_evidence._ADAPTER_MODULES` — when a tier lands or a report is added, update this
-table in the same change.
+Every active edition supports consolidation, comparisons between environments,
+vs Baseline and vs TSN. Each pair also has a PDF vs Excel check. Evidence means
+the two source prints can be cropped for a qualifying comparison. Update this
+table with `report_catalog.py` and the two registries in `visual_evidence.py`.
 
 | # | Export type (stable key) | Saves as | Consolidate | vs TSN | PDF↔Excel self-check | Cross-env | Matrix rows | Evidence images |
 |---|---|---|---|---|---|---|---|---|
 | 1 | TSAR: Ramp Summary (`ramp_summary`) | PDF | ✓ (parses its own PDFs) | ✓ aggregate | ✓ ¹ | ✓ | ✓ | — (aggregate ⁵) |
 | 1b | TSAR: Ramp Summary (Excel) (`ramp_summary_excel`) | XLSX | ✓ ¹ (count tables) | ✓ aggregate | n/a | ✓ aggregate | ✓ | — (aggregate ⁵) |
-| 2 | TSAR: Ramp Detail (`ramp_detail`) | XLSX | ✓ | ✓ flat | n/a | ✓ | ✓ | ✓ |
+| 2 | TSAR: Ramp Detail (`ramp_detail`) | XLSX | ✓ | ✓ flat | n/a | ✓ | ✓ | — |
 | 2b | TSAR: Ramp Detail (PDF) (`ramp_detail_pdf`) | PDF | ✓ | ✓ (+ the print-only On/Off + Ramp Type ²) | ✓ | ✓ | ✓ | ✓ |
-| 3 | Highway Sequence Listing (`highway_sequence`) | XLSX | ✓ | ✓ flat, county+PM key | n/a | ✓ | ✓ | ✓ |
+| 3 | Highway Sequence Listing (`highway_sequence`) | XLSX | ✓ | ✓ flat, county+PM key | n/a | ✓ | ✓ | — |
 | 3b | Highway Sequence Listing (PDF) (`highway_sequence_pdf`) | PDF | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| 4 | Highway Log (`highway_log`) | XLSX | ✓ | ✓ flat, roadbed/ditto-aware | n/a | ✓ | ✓ | ✓ |
+| 4 | Highway Log (`highway_log`) | XLSX | ✓ | ✓ flat, roadbed/ditto-aware | n/a | ✓ | ✓ | — |
 | 4b | Highway Log (PDF) (`highway_log_pdf`) | PDF | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | 5 | Intersection Summary (`intersection_summary`) | XLSX | ✓ (category counts) | ✓ aggregate | n/a | ✓ | ✓ | — (aggregate ⁵) |
 | 5b | Intersection Summary (PDF) (`intersection_summary_pdf`) | PDF | ✓ ¹ (parses its own prints) | ✓ aggregate | ✓ | ✓ aggregate | ✓ | — (aggregate ⁵) |
-| 6 | Intersection Detail (`intersection_detail`) | XLSX | ✓ | ✓ flat | n/a | ✓ | ✓ | ✓ |
+| 6 | Intersection Detail (`intersection_detail`) | XLSX | ✓ | ✓ flat | n/a | ✓ | ✓ | — |
 | 6b | Intersection Detail (PDF) (`intersection_detail_pdf`) | PDF | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| 7 | Highway Detail (`highway_detail`) | XLSX | ✓ | ✓ flat, canonical roadbed key | n/a | ✓ | ✓ | ✓ |
+| 7 | Highway Detail (`highway_detail`) | XLSX | ✓ | ✓ flat, canonical roadbed key | n/a | ✓ | ✓ | — |
 | 7b | Highway Detail (PDF) (`highway_detail_pdf`) | PDF | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | 8 | Highway Summary (`highway_summary`) | XLSX | ✓ (category miles) | ✓ aggregate ³ | n/a | ✓ aggregate | ✓ | — (aggregate ⁵) |
 | 8b | Highway Summary (PDF) (`highway_summary_pdf`) | PDF | ✓ ¹ (parses its own prints) | ✓ aggregate | ✓ | ✓ aggregate | ✓ | — (aggregate ⁵) |
@@ -61,7 +68,9 @@ table in the same change.
 | 9 | Clean Road: Highway (`clean_highway`) | XLSX | ✓ ⁷ | ✓ flat, county+PM key | n/a | ✓ | ✓ | — ⁷ |
 | 10 | Clean Road: Intersection (`clean_intersection`) | XLSX | ✓ ⁷ | ✓ flat, county+PM key | n/a | ✓ | ✓ | — ⁷ |
 | 11 | Clean Road: Ramp (`clean_ramp`) | XLSX | ✓ ⁷ | ✓ flat, county+PM key | n/a | ✓ | ✓ | — ⁷ |
-| 9b–11b | Clean Road: … (PDF) (`clean_highway_pdf` / `clean_intersection_pdf` / `clean_ramp_pdf`) | PDF | ✓ ⁷ (reads the print's table) | ✓ | ✓ | ✓ | ✓ | Highway: cross-env + vs Baseline only ⁷ |
+| 9b | Clean Road Highway (PDF) (`clean_highway_pdf`) | PDF | ✓ ⁷ | ✓ | ✓ | ✓ | ✓ | Cross-env + vs Baseline only ⁷ |
+| 10b | Clean Road Intersection (PDF) (`clean_intersection_pdf`) | PDF | ✓ ⁷ | ✓ | ✓ | ✓ | ✓ | — |
+| 11b | Clean Road Ramp (PDF) (`clean_ramp_pdf`) | PDF | ✓ ⁷ | ✓ | ✓ | ✓ | ✓ | — |
 
 Plus one **consolidate-only source** (not an export type): **TSN Highway Log (PDF)**
 (`cons:tsn_highway_log`) — TSN district prints the user drops into
@@ -103,11 +112,11 @@ retired the separate `input/` folder).
    sources in `ground-truth/All Reports 7.9`), ending the dev-site dependency.
    **Highway Summary and Highway Detail were released on 2026-08-17** and export from
    prod like the rest; Route History exists on dev only.
-5. **Evidence images require a row-level comparison and a TSMIS PDF edition** — the
-   generator renders the exact differing CELL from both systems' prints. The two
-   aggregate comparisons (Ramp Summary, Intersection Summary) compare statewide
-   category COUNTS, so there is no per-row cell to render; they are named in the
-   toggle's no-support line by design.
+5. **Evidence images require two independent prints and a row-level comparison.**
+   A check mark covers vs TSN, cross-environment and vs Baseline on that PDF
+   edition. The three aggregate reports compare category totals in counts or
+   miles. They have no individual row to crop. Excel and PDF vs Excel checks
+   have no second print. Clean Road Highway has the narrower support in note 7.
 6. **Route History Table is a wired-but-DISABLED placeholder** (stable id 15,
    v0.25.1 — the v0.18.1 reserved-groundwork pattern): the dev site's new report is
    an embedded SSRS page (`route_history.js` iframes the TSN report server; users
@@ -141,25 +150,22 @@ retired the separate `input/` folder).
    `tsn_load_clean_road.build_into_highway` (marker v1), and
    `compare_clean_highway_tsn` diffs the two in both flavors with every column
    indexed back to its source layer (the built workbook's `Provenance` sheet +
-   the comparison Notes). The Intersection/Ramp ArcGIS builds are not written
-   yet (roadmap G1) — they follow the same pattern (design + censused mappings in
-   [planning/cleanroad-highways.md](planning/cleanroad-highways.md)), and the
-   site's own Intersection/Ramp exports, real since the 2026-10-02 delivery, are
-   what those builds will be compared against.
+   the comparison Notes). All three Clean Road reports now compare each export
+   edition with its ArcGIS build. Intersection offers both IM tables and Master
+   Intersection builds. Three-way uses IM tables. Only Highway offers a direct
+   comparison between a layer build and TSN without a site export.
 
-**Cross-cutting engine capabilities** (all reports, unless noted): resume + retry +
-skip/cancel + fast-fail per route; **fast mode** (N parallel browsers);
-**coalescing** (selecting both editions of one report generates each route once —
-HL, ID, HD, HSL, RD pairs — on the standard path since v0.19.2, in fast mode and
-for matrix-queued edition steps since v0.32.0); **dated per-route filenames**
-(v0.32.0 — run-folder identity front-anchored, legacy names honored on resume;
-see [engine-and-reliability.md](engine-and-reliability.md));
-**auto-consolidate on export finish** (the
-twelve `_AUTO_CONSOLIDATOR` families — the PDF editions consolidate via the matrix
-instead, needing a scratch convert dir; Ramp Summary's native PDF is the exception); the **Everything matrix** + **Compare by-day
-matrix** (one row per comparison-integrated family; env / vs-TSN / vs-Excel modes per
-row); **on-demand per-cell evidence cameras** on built, fresh vs-TSN cells (the
-evidence-capable rows above).
+**Shared behavior.** Export jobs support resume, retry, cancellation and parallel
+browsers. When the two exports share a render, the app can save both editions
+from one route load. The dated filenames and run folders are described in
+[engine and reliability](engine-and-reliability.md).
+
+`report_catalog._AUTO_CONSOLIDATOR` lists 12 editions, including Ramp Summary's
+native PDF. Other print editions use the matrix PDF consolidation path.
+The Everything matrix has 22 rows and 56 choices across those rows. Highway
+Log exposes the same PDF vs Excel check from either edition. The 55 distinct
+comparisons and each evidence option are listed in
+[comparison coverage](comparison-coverage.md).
 
 TSN-side datasets backing the vs-TSN column (`report_catalog.TSN`; the library
 normalizes each raw source once and caches it — see
@@ -182,6 +188,13 @@ normalizes each raw source once and caches it — see
 Each edition of a report reads its family's ONE dataset (`tsn_subdir` on the matrix row):
 Ramp Summary (Excel) reads `ramp_summary`, the summary PDFs read their Excel sibling's,
 and both Clean Road editions read `clean_<kind>`.
+
+**Moving a TSN library.** Keep the raw files and the complete consolidated
+folder, including `_state`. A changed workbook timestamp alone no longer forces
+a rebuild when the app can verify the same bytes and source certificate.
+Preserve raw timestamps. Raw files newer than the original build or the copy
+still require a rebuild. A changed explicit file pick still needs to be selected
+again. See [the TSN freshness rules](comparison-engine.md#copied-tsn-libraries).
 
 ## `ReportSpec` -- what makes one report differ from another
 
@@ -777,7 +790,8 @@ COMPARE_GROUPS = [
 - `group="env"` -- every report's **between-environments** comparison (Ramp Summary/Detail, Highway Sequence, Highway Log, **Intersection Summary/Detail**, **Highway Detail**, **Highway Summary**, the **Clean Road** trio, and the **other editions** — Highway Log (PDF) + Intersection Detail (PDF) + Highway Detail (PDF) + Highway Sequence (PDF) + Ramp Detail (PDF) + Ramp Summary (Excel) + Intersection Summary (PDF) + Highway Summary (PDF) + the three Clean Road (PDF) editions). Folder-to-folder only.
 - `group="tsn"` -- the file-based **TSMIS-vs-TSN** comparisons. 22 of them, one for EVERY comparison-integrated edition (Highway Log Excel/PDF, Ramp Detail Excel/PDF, Ramp Summary PDF/Excel, Intersection Summary Excel/PDF, Intersection Detail Excel/PDF, Highway Sequence Excel/PDF, Highway Detail Excel/PDF, Highway Summary Excel/PDF, Clean Road Highway/Intersection/Ramp Excel/PDF — the Highway Detail pair v0.20.0, the Highway Sequence (PDF) v0.25.0, the Ramp Detail (PDF) v0.26.0, Highway Summary v0.37.0, and the remaining nine editions v0.48.0). Route History has no export, so it has no comparisons at all.
 - `group="self"` -- the eleven **PDF-vs-Excel** consistency self-checks (Highway Log, Intersection Detail, Highway Detail, Highway Sequence, Ramp Detail, and since v0.48.0 Ramp Summary, Intersection Summary, Highway Summary and the three Clean Road reports): a report's PDF render vs its Excel render, one system in one environment — neither cross-environment nor vs-TSN, so its own sub-tab (CMP-AUD-014, formerly mislabeled under `env`).
-- The GUI also appends a **third** sub-tab on its own, the day-keyed **"vs TSN Matrix"** (group id `tsn_by_day`) — not a registry comparison type.
+- The Compare tab also offers the vs TSN, vs Baseline, PDF vs Excel and Three
+  Days matrices. They have separate controls and reuse the comparison engines.
 
 A new cross-environment comparison is `group="env"`; a new TSMIS-vs-TSN one is `group="tsn"`; a brand-new family can add its own sub-tab by appending to `COMPARE_GROUPS`. `group` is independent of `kind`, so the files/folders input plumbing is untouched. (v0.16.1 staging moved HL's cross-env row from the old `highway_log` group to `env` and renamed that sub-tab to `tsn`.)
 

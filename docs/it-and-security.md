@@ -27,18 +27,18 @@ change. The handout omits the §8 audit P-codes / threat model on purpose.
 
 | Destination | When | Why | Auth |
 |---|---|---|---|
-| `tsmis.dot.ca.gov` (or the per-env host; a Settings override is restricted to `*.ca.gov`) | Every export / sign-in / env check | Load the TSMIS report page and pull report data (the page itself fetches from a Caltrans intranet ArcGIS host) | The user's Caltrans SSO session |
+| `tsmis.dot.ca.gov`, `tsmis-dev.dot.ca.gov` or a `*.ca.gov` host configured in Settings | Sign-in, background and manual access checks, exports and optional site capture | Load the TSMIS report page and pull data from a Caltrans intranet ArcGIS host | The user's Caltrans SSO session |
 | The Caltrans ArcGIS **portal / Azure AD IdP** (the page's `CONFIG.oauthAuthorizeUrl` host) | During sign-in only | Standard OAuth/SAML sign-in; the access token comes back in the URL fragment and lives only in page memory (~120 min) | Caltrans SSO / Windows device account |
 | `api.github.com` + GitHub's release-asset CDN (a `*.githubusercontent.com` host, resolved at download time) | The one-click **update check** (launch + when the version chip is clicked) and download | Read the latest release tag; download the update zip + its `.sha256` | None — public repo, read-only |
 | Playwright's Chromium CDN | **Only** the `.bat` first-time setup, or the optional Settings ▸ "Download Built-in Chromium" | Fetch the bundled-browser binary | None |
 | The TSMIS ArcGIS feature service (`rhapps-prod.dot.ca.gov/server/rest/services/TSMIS/lrs_tsmis/FeatureServer`) | **Only** ArcGIS ▸ Layers ▸ Refresh / Check ArcGIS Pro (v0.46.0) | Read the TSMIS layers' attribute tables — made by **ArcGIS Pro's own Python** (a separate process, below), not by the app | The user's ArcGIS Pro sign-in (its own credential store; the app never sees or stores it) |
 | The CSMS supporting feature service on the same host (`rhapps-prod.dot.ca.gov/ars/rest/services/TSMIS/csms_supporting_prod/FeatureServer`, its Master Intersection layer only) | **Only** ArcGIS ▸ Layers ▸ Refresh (2026-11-22) | Read that one layer's attribute table, the same way: ArcGIS Pro's own Python, read-only | The same ArcGIS Pro sign-in (one portal for both services) |
 
-It makes **no other outbound connections** — no analytics, no telemetry, no
-crash-reporting service, no license server. The default `win64` build does not
-download a browser at all (it drives the machine's existing Edge/Chrome).
+The app has no analytics, telemetry, crash-reporting service or license server.
+The default `win64` build uses an installed Edge or Chrome browser. Browser and
+ArcGIS services may also make their own connections.
 
-**The one other program it starts (v0.46.0).** ArcGIS ▸ Layers runs
+**ArcGIS Pro.** ArcGIS ▸ Layers runs
 `arcgis_worker\export_layers.py` (a plain Python file inside the app's
 `_internal\arcgis_worker\`) with **ArcGIS Pro's own** `python.exe`
 (`…\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe`, found through ArcGIS
@@ -75,16 +75,25 @@ re-signed certificate and break the updater on exactly the managed PCs that need
 
 ## 2. Files it reads and writes
 
-App-private data defaults **next to the `.exe`** (or `%LOCALAPPDATA%\TSMIS Exporter` if
-that folder is read-only — see `scripts/paths.py`, `_resolve_data_root` → `DATA_ROOT`).
-User-authorized exceptions may live elsewhere: the configured Export-Everything
-destination and its comparisons, an explicit TSN workbook selected for reading, and
-workbooks/ZIPs chosen in native Save dialogs. The app does not write to system
-locations, the registry, or other users' profiles.
+App-private data defaults **next to the `.exe`**. If the app folder is
+read-only, `scripts/paths.py` selects `%LOCALAPPDATA%\TSMIS Exporter` as
+`DATA_ROOT`. Read-only copies for the same user share that location. Temporary
+work can use `%TEMP%`. The user can choose other locations for Export Everything,
+TSN inputs, comparison workbooks and diagnostic ZIPs.
+
+**Share the original release ZIP.** Keep each working folder in a private local
+location. A synchronization service such as OneDrive can copy active sessions
+and reports to other devices. Removing a read-only installation leaves the
+shared fallback data folder in place.
+
+On Windows a named mutex allows one interactive window per resolved data
+folder on this PC. The name contains a digest of the folder path. The OS
+releases the handle on process exit. Separate folders, worker processes,
+updater swap mode, self-tests and evidence collection can still run.
 
 - `output\…` — the exported PDF/XLSX reports and run-report CSVs (`OUTPUT_ROOT`).
-- `input\tsn_highway_log\…` — TSN PDFs the user drops in (consolidate feature;
-  `INPUT_ROOT`).
+- `tsn_library\…` holds the TSN reference PDFs, workbooks and consolidated data.
+- `arcgis_layers\…` holds layer exports and the index generated through ArcGIS Pro.
 - `data\` (the app-private `_PRIVATE` tree) — the app's own data: `logs\` (rotating
   diagnostics, `LOG_DIR`), `config.json` (settings, `CONFIG_FILE`), the WebView2
   profile (`WEBVIEW_PROFILE_DIR` = `data\webview2`), the Edge sign-in profile
@@ -99,18 +108,45 @@ locations, the registry, or other users' profiles.
 - `scripts\tsmis_auth.json` (dev) / `data\tsmis_auth.json` (packaged) — the saved
   sign-in session (`AUTH`). **Treat as a credential.** Plaintext Playwright
   `storage_state` (cookies); see §6.
-- `data\logs\failures\` (`FAILURES_DIR`) — best-effort screenshots + page HTML when
-  a route or sign-in fails, for diagnosis. May contain report data; it is **never**
-  added to the shareable support bundle.
+- `data\failures\` (`FAILURES_DIR`) can contain screenshots or page HTML from a
+  failed route or sign-in. The support bundle excludes these dumps.
 
 (In a frozen build `AUTH`, `LOG_DIR`, `CONFIG_FILE`, etc. all sit under
 `DATA_ROOT\data`; in a dev run `_PRIVATE` is the repo root and `AUTH` is
 `scripts/tsmis_auth.json`, so the `.bat` workflow is unchanged.)
 
+### Saved sign-in and Microsoft Edge
+
+Both the saved session and the Edge sign-in profile may contain live cookies.
+**Settings ▸ Forget saved sign-in** removes the session file. The Windows
+account can still sign in through the separate Edge profile.
+
+`auth_nav._icacls_for_current_user()` reads the user SID from the Windows
+process token. It obtains the system path to `icacls.exe` and passes the
+numeric SID directly, avoiding account-name resolution on domain and Azure
+AD machines. The app requests full control for that user and removes
+inherited permissions on two newly created objects.
+
+- `auth_nav.save_auth_state` applies permissions to an empty temporary file
+  before writing cookies. It then replaces the previous session atomically.
+  Failed writes and replacements leave the previous file intact and attempt
+  to remove the temporary file. A forced process exit can leave a partial
+  temporary file, so the entire folder should remain private.
+- `edge_device._ensure_profile_dir` applies an inheritable grant when it
+  creates the sign-in profile. It leaves existing profiles alone.
+
+The app starts `icacls.exe` directly with no console and a ten-second timeout.
+If the token lookup or permissions change fails, the app logs the problem
+and continues with the available filesystem permissions. It never substitutes
+a username from the environment. `build/check_persistence.py` covers the SID
+argument, interruption and policy refusal. A local frozen Windows run verified
+the resulting NTFS permissions on synthetic data. A managed Azure AD device
+still needs field verification.
+
 ## 3. Browser flags it sets (and why)
 
-These are the only non-default low-level options, all on automated browser contexts
-(defined in `scripts/common.py`):
+Browser automation uses `scripts/browser_channels.py` and `scripts/edge_device.py`.
+The separate WebView2 window has its own loopback listener.
 
 - **Local Network Access (LNA)** — `_LNA_ARGS`:
   `--disable-features=LocalNetworkAccessChecksWarnings`,
@@ -128,13 +164,13 @@ These are the only non-default low-level options, all on automated browser conte
   itself into a work profile mid-login (returned as `http://127.0.0.1:<port>` for a
   CDP re-attach). The port is a free local port, bound to loopback, and only open
   while that one sign-in window is up. No remote access.
-- **The window's own page server** (`127.0.0.1:42001`, pywebview's default
-  port): the app's interface is plain files served to its own WebView2 from a
-  small HTTP server inside the process, bound to loopback, for as long as the
-  window is open. The IT notes that ship beside the exe said "no inbound network
-  service" with only the sign-in port as an exception until 2026-11-13; they name
-  both now, and `check_shipped_readmes` holds that. A fixed port also means two
-  copies of the app would ask for the same one — see [roadmap.md](roadmap.md) J4.
+- **The window's page server.** `scripts/gui_page_server.py` binds exclusively
+  to `127.0.0.1` before the window receives a URL. The persistent window tries
+  port `42001` first. If unavailable, Windows assigns a free port. If both
+  attempts fail, the app explains what IT should check and stops opening the
+  window. Only flat HTML, CSS and JavaScript files from the bundled `ui/`
+  folder are served. WebView2 exchanges native messages with Python. The local
+  HTTP listener exposes no bridge calls, settings, sign-in state or reports.
 
 ## 4. Mark-of-the-Web (MOTW) handling
 
@@ -162,8 +198,9 @@ narrative: [lessons.md](lessons.md); the strip routine itself is
   extracting. A mismatch refuses the install.
 - Installs by COPY-then-RENAME of **only the known bundle items** (`TSMIS
   Exporter.exe`, `_internal`, `Start Here.txt`, `IT-README.txt`) — an unexpected
-  staged file is ignored. User data (`output\`, `input\`, `data\`) is never in the update and is
-  never touched. A failed swap rolls back to the previous version.
+  staged file is ignored. The swap leaves `output\`, `tsn_library\`,
+  `arcgis_layers\` and `data\` in place. A failed swap rolls back to the
+  previous version.
 - A read-only install can't self-update; it opens the release page instead.
 - Build-time dependencies are hash-pinned in `requirements-build.lock.txt` and
   `build.ps1` installs them with `--require-hashes`; CI also runs `pip-audit`.
@@ -177,11 +214,9 @@ narrative: [lessons.md](lessons.md); the strip routine itself is
   switch on. Until a trusted signature ships, SmartScreen may warn on first run and
   EDR/AV may treat the self-updating exe with suspicion (the audit's
   `IT-UNSIGNED-SELF-MODIFY-EDR` finding; signing calms it).
-- **The saved session file is plaintext** (`storage_state` cookies, written by
-  `common.save_auth_state`), protected only by NTFS file permissions in the user's
-  own app folder. Windows DPAPI (`CryptProtectData`) at-rest encryption is the
-  candidate hardening (the code comment at `common.save_auth_state` points back at
-  this doc).
+- **The saved session file is plaintext.** Its protection depends on filesystem
+  permissions and the choice of storage location (§2). Windows DPAPI encryption
+  remains a possible hardening step.
 
 ## 7. Code-signing — the recommended path
 
@@ -340,14 +375,15 @@ These controls have current executable checks; re-audit them when their boundari
   recovery, and cleanup all receive target-aware guards and bind created-object identities.
   `check_owned_dir.py`, `check_artifact_store.py`, and `check_matrix_ownership.py` execute
   ordinary replacement plus real Windows junction cases.
-- **The support bundle excludes the auth file and browser profiles.**
-  `gui_api.save_support_bundle` adds only the rotating logs (`tsmis.log*`,
-  `crash.log`, `update_helper.log`), up to 50 recent run-report CSVs, and a
-  `manifest.txt`; that manifest includes only the diagnostic settings explicitly
-  allowlisted by `settings.support_bundle_settings()`. Its own docstring + the
-  user-facing message say it carries "this
-  PC's name in paths" so it's "safe to send to the TSMIS maintainer, not safe to post
-  publicly" — and **never** the saved login, profiles, or `FAILURES_DIR` dumps.
+- **Review support bundles before sharing.** The Settings button and
+  `--collect-evidence` use `evidence.collect`. Both include local paths and
+  file names, machine and environment facts, selected diagnostic settings,
+  logs, up to 50 recent run summaries and artifact metadata. They exclude
+  saved credentials, browser profiles, failure dumps and report contents
+  during automatic collection. The command line also runs an offline
+  self-test and can include real PDFs and workbooks from a folder explicitly
+  supplied with `--evidence-dir`. The app saves the ZIP locally and does
+  not send it automatically.
 - **Validation evidence is credential-scanned at the final ZIP boundary.** Diagnostic
   text is redacted through the shared credential grammar, then every final member is
   scanned before publication — member names/comments/extra fields, UTF-8/UTF-16 and
@@ -401,6 +437,5 @@ In priority order:
 
 ---
 
-*Questions: see the rotating logs (`data\logs\tsmis.log`) and the "Save support
-bundle" button, which packages logs + settings (and this PC's name in paths) for the
-maintainer — never the saved login.*
+*For troubleshooting, start with the rotating logs (`data\logs\tsmis.log`).
+Review the diagnostic ZIP described in §8.3 before sharing it with support.*

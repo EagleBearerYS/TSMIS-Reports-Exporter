@@ -9,53 +9,27 @@ common.py re-exports the public names.
 Console-free; the `"tsmis.auth"` logger name is preserved.
 """
 import logging
-import os
-import re
 import socket
-import subprocess
 import time
 
 from paths import EDGE_LOGIN_PROFILE_DIR
-from errors import AuthError
+from errors import AccessDeniedError, AuthError, PreflightError, SiteUnreachableError
 from site_target import get_url
 from browser_channels import _LNA_ARGS, _new_app_context, launch_browser
-from auth_nav import auth_state, is_logged_in, navigate_with_auth
+from auth_nav import _restrict_to_owner, auth_state, is_logged_in, navigate_with_auth
 
 log = logging.getLogger("tsmis.auth")
 
 
 def _ensure_profile_dir():
-    """Create the sign-in profile dir and, ONCE (on creation), tighten its NTFS
-    ACL to the current user — the profile's Cookies DB holds the same live TSMIS
-    session the saved-login file gets this treatment for (SEC-04). (OI)(CI)
-    makes new children inherit the owner-only ACE, so everything Edge writes in
-    here stays owner-only. Best-effort like the auth-file hardening: any failure
-    logs and keeps the inherited (still user-readable) ACL."""
-    existed = EDGE_LOGIN_PROFILE_DIR.is_dir()
-    EDGE_LOGIN_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-    if existed or os.name != "nt":
-        return
-    user = os.environ.get("USERNAME", "")
-    if not re.fullmatch(r'[^"/\\\[\]:;|=,+*?<>]{1,104}', user):
-        log.info("auth: profile ACL tighten skipped (USERNAME missing/invalid: %r)",
-                 user)
-        return
+    """Set inheritable owner permissions only when we create the profile."""
     try:
-        cp = subprocess.run(
-            ["icacls", str(EDGE_LOGIN_PROFILE_DIR), "/inheritance:r",
-             "/grant:r", f"{user}:(OI)(CI)F"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
-            text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            check=False)
-        if cp.returncode != 0:
-            first = next((ln for ln in (cp.stdout or "").splitlines()
-                          if ln.strip()), "")
-            log.info("auth: profile ACL tighten non-zero (rc=%s)%s; kept the "
-                     "inherited ACL", cp.returncode,
-                     f": {first.strip()}" if first else "")
-    except (OSError, subprocess.SubprocessError) as e:
-        log.info("auth: profile ACL tighten skipped (%s: %s)", type(e).__name__, e)
-
+        EDGE_LOGIN_PROFILE_DIR.mkdir(parents=True)
+    except FileExistsError:
+        if not EDGE_LOGIN_PROFILE_DIR.is_dir():
+            raise
+        return
+    _restrict_to_owner(EDGE_LOGIN_PROFILE_DIR, directory=True)
 
 
 def _free_local_port():
@@ -280,7 +254,7 @@ def capture_edge_login_state_from_profiles(p, *, timeout_ms=20_000, should_cance
     return None, None
 
 
-def open_edge_device_context(p, *, headless=True):
+def open_edge_device_context(p, *, headless=True, should_cancel=None, budget_s=60):
     """Open the app-owned persistent Edge sign-in profile, logged in and ready.
 
     The one-click Windows sign-in lives in the durable login profile
@@ -301,6 +275,8 @@ def open_edge_device_context(p, *, headless=True):
     profiles = _known_edge_profile_names()
     attempts = []
     for profile_name in profiles:
+        if should_cancel and should_cancel():
+            break
         ctx = None
         log.info("auth: device sign-in: opening Edge profile %r (headless=%s)",
                  profile_name, headless)
@@ -310,6 +286,8 @@ def open_edge_device_context(p, *, headless=True):
                 headless=headless,
                 args=_LNA_ARGS + [f"--profile-directory={profile_name}"],
             )
+            if should_cancel and budget_s < 60:
+                launch_kwargs["timeout"] = 10000
             # Pre-grant local-network-access like every other automated
             # context; retry without it for browsers that don't know the name.
             try:
@@ -325,18 +303,31 @@ def open_edge_device_context(p, *, headless=True):
                     "for Edge profile %r (%s: %s); retrying without it",
                     profile_name, type(e).__name__, reason,
                 )
+                if should_cancel and should_cancel():
+                    break
                 ctx = p.chromium.launch_persistent_context(
                     str(EDGE_LOGIN_PROFILE_DIR), **launch_kwargs,
                 )
             page = _first_or_new_page(ctx)
-            navigate_with_auth(page)
+            if should_cancel is None:
+                navigate_with_auth(page)
+            elif not should_cancel():
+                navigate_with_auth(page, budget_s=budget_s, should_cancel=should_cancel)
             if is_logged_in(page):
                 log.info("auth: device sign-in succeeded with Edge profile %r",
                          profile_name)
                 return ctx, page
+            if not (should_cancel and should_cancel()):
+                signals = auth_state(page).get("signals")
+                if isinstance(signals, dict) and str(signals.get("accessDenied", "")).startswith("visible"):
+                    raise AccessDeniedError("TSMIS denied access to this environment.")
             attempts.append(f"{profile_name}: opened but did not sign in")
             log.info("auth: device sign-in: profile %r opened but did not sign in",
                      profile_name)
+        except (SiteUnreachableError, PreflightError):
+            if ctx is not None:
+                ctx.close()
+            raise
         except Exception as e:
             # The classic field failure here is "profile already in use" --
             # the profile can only be open in ONE browser at a time.
@@ -353,7 +344,7 @@ def open_edge_device_context(p, *, headless=True):
     raise AuthError(
         "Automatic sign-in could not complete on this PC "
         f"(tried {len(profiles)} Edge profile(s); details in the log). "
-        "Please log in."
+        "Choose Sign in and complete the prompts in the browser."
     )
 
 

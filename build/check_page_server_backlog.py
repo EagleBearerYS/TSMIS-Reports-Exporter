@@ -1,4 +1,4 @@
-"""The window's page server holds a burst of connections it cannot accept yet.
+"""The window owns its loopback port and holds the page's initial connection burst.
 
 pywebview serves ``ui/`` from a wsgiref server, and the page asks for its
 stylesheet and twelve scripts six connections at a time. socketserver's stock
@@ -7,8 +7,8 @@ accepting the first of them (the interpreter busy on another thread: a cold
 start, a job, an on-access scan), the sixth connection was refused outright —
 Chromium's net log named it, ``ERR_CONNECTION_REFUSED`` on the sixth file of the
 page, 2 ms after it asked. That one script never ran, the page came up half
-built, and nothing told the user why. `gui_api` widens the queue before any
-window starts; this holds the behaviour rather than the number:
+built, and nothing told the user why. `gui_page_server` widens just the
+window's queue. This holds the behaviour rather than the number:
 
   * a server started the way pywebview starts it keeps a whole burst waiting
     while its accept loop is held, then serves every one of them;
@@ -19,19 +19,21 @@ Run from the repo root:  build\\.venv\\Scripts\\python.exe build\\check_page_ser
 """
 from __future__ import annotations
 
+import http.client
 import socket
 import sys
 import threading
-import time
 import wsgiref.simple_server as simple_server
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "build"), str(ROOT)]
 
 STOCK_QUEUE = simple_server.WSGIServer.request_queue_size   # before the app is imported
 
-import gui_api  # noqa: E402  — importing the GUI core is what widens the queue
+import gui_api  # noqa: E402
+from gui_page_server import _Listener  # noqa: E402
 from webview import http as page_http  # noqa: E402
 
 BURST = 24
@@ -47,20 +49,20 @@ def check(name, cond, detail=""):
 
 
 class _HeldAccept:
-    """Stops every wsgiref server from ACCEPTING while closed — the state the
+    """Stops the app's listener from ACCEPTING while closed — the state the
     window's process is in when another thread has the interpreter."""
 
     def __init__(self):
         self._open = threading.Event()
         self._open.set()
-        real = simple_server.WSGIServer.get_request
+        real = _Listener.get_request
         gate = self._open
 
         def get_request(server):
             gate.wait(30)
             return real(server)
 
-        simple_server.WSGIServer.get_request = get_request
+        _Listener.get_request = get_request
 
     def hold(self):
         self._open.clear()
@@ -70,7 +72,7 @@ class _HeldAccept:
 
     def remove(self):
         self._open.set()
-        del simple_server.WSGIServer.get_request
+        del _Listener.get_request
 
 
 def _get(port, path="/index.html", sock=None):
@@ -92,20 +94,55 @@ def _get(port, path="/index.html", sock=None):
         sock.close()
 
 
-def _start_server(index):
-    """A page server exactly as `webview.start` makes one; returns its port
-    once it answers."""
-    _address, _common, server = page_http.BottleServer.start_server([str(index)], None)
-    deadline = time.monotonic() + 15
-    while True:
+def _start_server(index, preferred=None):
+    """Same hook as the window. It must already be listening on return."""
+    address, common, server = page_http.start_server(
+        urls=[str(index)], http_port=preferred, server=gui_api.PageServer)
+    assert address == f"http://127.0.0.1:{server.port}/" and common == str(index.parent)
+    return server.port
+
+
+def _check_collision(index):
+    with socket.socket() as occupied:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        preferred = occupied.getsockname()[1]
+        port = _start_server(index, preferred)
+        check("an occupied port stays with its owner and the GUI gets another",
+              port != preferred)
+        if port == preferred:
+            return
+
+        def fetch(path):
+            http_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                http_conn.request("GET", path)
+                response = http_conn.getresponse()
+                return response.status, response.read()
+            finally:
+                http_conn.close()
+
+        assets = [p for p in index.parent.iterdir() if p.is_file()]
+        check("the alternate port serves every bundled UI file intact",
+              all(fetch("/" + path.name) == (200, path.read_bytes()) for path in assets))
+        check("files outside ui/ and arbitrary paths are unavailable",
+              all(fetch(path)[0] == 404 for path in ("/../gui_api.py", "/%2e%2e%5capp.js",
+                                                      "/js_api/anything", "/config.json")))
+
+
+def _check_blocked(index):
+    with patch("gui_page_server.make_server", side_effect=OSError("blocked")) as bind:
         try:
-            if "200" in _get(server.port):
-                return server.port
-        except OSError:  # silent-ok: not listening yet — retried until the deadline
-            pass
-        if time.monotonic() > deadline:
-            raise RuntimeError("the page server never answered")
-        time.sleep(0.05)
+            _start_server(index, preferred=42001)
+        except gui_api.PageServerError as exc:
+            attempts = [call.args[:2] for call in bind.call_args_list]
+            check("blocked loopback stops startup with a specific diagnostic",
+                  attempts == [("127.0.0.1", 42001), ("127.0.0.1", 0)]
+                  and str(exc) == "blocked")
+        else:
+            raise AssertionError("sent the window to a port we could not bind")
 
 
 def _burst(port, count):
@@ -154,12 +191,12 @@ def _held_burst(gate, port):
 def main():
     index = gui_api._ui_index_path()
     check("the UI entry page exists", index.exists(), str(index))
-    check("pywebview builds its page server on the class the app widens",
-          page_http.WSGIServer is simple_server.WSGIServer)
-    widened = simple_server.WSGIServer.request_queue_size
-    check("importing the GUI core widens the page server's listen queue",
-          widened >= 64 and widened == getattr(gui_api, "PAGE_SERVER_BACKLOG", None),
+    widened = _Listener.request_queue_size
+    check("only the app's listener has a wider queue",
+          widened >= 128 and simple_server.WSGIServer.request_queue_size == STOCK_QUEUE,
           f"queue is {widened} (stock {STOCK_QUEUE})")
+    _check_collision(index)
+    _check_blocked(index)
 
     gate = _HeldAccept()
     try:
@@ -173,11 +210,11 @@ def main():
 
         # Control: the same server on the stock queue must show the fault, or
         # the two checks above prove nothing on this machine.
-        simple_server.WSGIServer.request_queue_size = STOCK_QUEUE
+        _Listener.request_queue_size = STOCK_QUEUE
         try:
             stock_port = _start_server(index)
         finally:
-            simple_server.WSGIServer.request_queue_size = widened
+            _Listener.request_queue_size = widened
         connected, refused, _served = _held_burst(gate, stock_port)
         check(f"control: on the stock queue of {STOCK_QUEUE} the same burst is partly refused",
               refused > 0 and connected < BURST,

@@ -601,14 +601,40 @@ def _resolve_dest_drop(legacy_dest, report):
 # --------------------------------------------------------------------------- #
 # Status (drives the Settings ▸ TSN reports panel)
 # --------------------------------------------------------------------------- #
-def status(report):
+def copied_outcome_current(path, certificate):
+    """Only a certified canonical library may carry its outcome across a copy.
+
+    The comparison capture reads the generic producer outcome before copying
+    its source claims. Recheck that exact record against the whole library
+    without changing either file. An explicit pick elsewhere stays mtime-bound.
+    """
+    path = Path(path).absolute()
+    return any(path == consolidated_path(key).absolute()
+               and status(key, _expected_certificate=certificate)["current"]
+               for key in _REPORTS)
+
+
+def _copy_committed(cons):
+    """A copied certificate cannot stand in for an unfinished publication."""
+    meta = consolidation_meta.meta_path(cons)
+    try:
+        meta.with_name(meta.name + ".tmp").lstat()
+    except FileNotFoundError:  # silent-ok: no pending record is the expected state
+        return True
+    except OSError as e:
+        log.info("TSN copy publication cannot be verified for %s: %s", cons, e)
+    return False
+
+
+def status(report, *, _expected_certificate=None, _allow_copy=True):
     """{report, label, raw_present, raw_count, raw_newest_mtime,
         consolidated_present, consolidated_mtime, current}.
 
     `current` is True iff a consolidated workbook exists, its strict sidecar binds
     the current catalog normalizer + exact raw manifest + exact normalized workbook
-    bytes, and its mtime is at least as new as every raw member. A registered report
-    with no raw in the library reports raw_present=False (the user must import it)."""
+    bytes, and both the recorded build time and current workbook mtime are at
+    least as new as every raw member. A registered report with no raw in the
+    library reports raw_present=False (the user must import it)."""
     spec = get(report)
     raws, raw_probe_error = _raw_probe(report)
     raw_mtimes = [m for m in (_safe_mtime(p) for p in raws) if m is not None]
@@ -639,6 +665,7 @@ def status(report):
                        if isinstance(certificate, dict) else None)
     base_fields_valid = bool(
         isinstance(certificate, dict)
+        and (_expected_certificate is None or certificate == _expected_certificate)
         and isinstance(certificate.get("schema_version"), int)  # CMP-AUD-035
         and not isinstance(certificate.get("schema_version"), bool)
         and certificate.get("schema_version") == consolidation_meta.SCHEMA_VERSION
@@ -652,10 +679,17 @@ def status(report):
         and not isinstance(certificate.get("failed_inputs"), bool)
         and certificate.get("failed_inputs") >= 0
         and certificate.get("untrusted", False) is False)
+    # A copied workbook may have a different mtime. Admit its metadata only
+    # provisionally: both timestamps must clear the raw freshness gate and
+    # every identity and completion check below must pass. A producer checking
+    # its own write must always find the exact stamp it just published.
+    copied = stored_built_at != cons_mtime
     metadata_current = bool(
         cons_exists and base_fields_valid
         and _finite_number(stored_built_at) and cons_mtime is not None
-        and stored_built_at == cons_mtime)
+        and (not copied or (_allow_copy and raw_newest is not None
+                            and min(stored_built_at, cons_mtime) >= raw_newest
+                            and _copy_committed(cons))))
     # A provenance-valid sidecar is not necessarily a reusable producer
     # outcome.  TSN is comparison ground truth: a producer that omitted or
     # failed any input must retain its PARTIAL diagnostic, but it must never be
@@ -798,7 +832,8 @@ def status(report):
             try:
                 final_certificate = _bound_sidecar_payload(
                     consolidation_meta.meta_path(cons))
-                pass_sidecar = final_certificate == certificate
+                pass_sidecar = (final_certificate == certificate
+                                and (not copied or _copy_committed(cons)))
 
                 final_raws, final_probe_error = _raw_probe(report)
                 if final_probe_error is not None:
@@ -861,6 +896,12 @@ def status(report):
             and sidecar_revalidated and workbook_revalidated)
         identity_token_current = False
     current = coherent_snapshot_current
+    if copied and not current:
+        # A timestamp mismatch without the complete, stable certificate still
+        # denotes stale metadata, including for internal publication checks.
+        metadata_current = producer_complete = norm_current = False
+        raw_manifest_current = normalized_workbook_current = identity_token_current = False
+        stored_version = None
     return {
         "report": report,
         "label": spec.label,
@@ -1062,7 +1103,7 @@ def build_consolidated(report, events=None, confirm_overwrite=None, force=False)
     # exist without a sidecar for legacy producers. TSN cannot: its raw manifest
     # and normalizer version are mandatory provenance. Re-read through the same
     # production status boundary consumers use; a helper-level True is not enough.
-    certified = status(report)
+    certified = status(report, _allow_copy=False)
     if not (certified.get("metadata_current")
             and certified.get("normalization_current")
             and certified.get("raw_manifest_current")

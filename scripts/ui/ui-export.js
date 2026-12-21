@@ -36,7 +36,7 @@ function openPreviewModal(worker, title, waitText) {
   actions.appendChild(close);
   m.appendChild(actions);
 
-  preview = { worker, body, note, timer: null };
+  preview = { worker, body, note, timer: null, waiting: true };
   if (worker > 0) {
     preview.timer = setTimeout(() => {
       if (preview && preview.worker === worker) {
@@ -56,6 +56,8 @@ function showPreviewEvent(ev) {
   // already closed it, drop the image silently (they can click again).
   if (!preview || preview.worker !== ev.w) return;
   clearTimeout(preview.timer);
+  preview.waiting = false;
+  preview.note.textContent = "";
   preview.body.textContent = "";
   if (ev.env_info) {
     const v = ev.env_info;
@@ -107,6 +109,7 @@ function requestPreview(worker, isRefresh) {
     openPreviewModal(worker, `Browser ${worker} — live screenshot`,
       "Asking the browser for a screenshot… it answers at its next safe moment (usually under 5 s).");
   } else if (preview) {
+    preview.waiting = true;
     preview.note.textContent = "Taking another…";
   }
 }
@@ -206,6 +209,7 @@ function renderPreflight() {
       || card.offsetParent === null) return;
   const tab = S.tab || "export";
   const rows = $("preflightRows");
+  $("signinSummary").classList.toggle("hidden", tab !== "export" && tab !== "everything");
   const targetEl = $("preflightTarget");
   rows.textContent = "";
   targetEl.classList.add("hidden");
@@ -225,7 +229,10 @@ function renderPreflight() {
   const showTarget = () => {
     const src = $("selSource").value, env = $("selEnv").value;
     targetEl.classList.remove("hidden");
-    targetEl.querySelector(".pf-target-text").textContent = `${srcLabel(src)} · ${envLabel(env)}`;
+    const site = S.st?.site_hosts?.[src + "-" + env];
+    const siteName = { dev: "Development site", main: "Main site", other: "Custom site" }[site];
+    targetEl.querySelector(".pf-target-text").textContent =
+      [srcLabel(src), envLabel(env), siteName].filter(Boolean).join(" · ");
     const acc = (S.st && S.st.env_access) || {};
     const e = acc[`${src}-${env}`];
     const badge = e && (ENV_ACCESS_BADGE[e.status] || ENV_ACCESS_BADGE.error);
@@ -233,32 +240,38 @@ function renderPreflight() {
   };
 
   if (tab === "export") {
-    $("preflightTitle").textContent = "Ready to export";
+    $("preflightTitle").textContent = "Export summary";
     showTarget();
     const labels = selectedReportKeys().map((k) => reportByKey(k).label).filter(Boolean);
     if (!labels.length) addRow("Reports", "Nothing selected — pick a report on the left", { warn: true });
     else addRow("Reports", labels.length === 1 ? labels[0] : `${labels.length} reports`, { title: true });
+    const unavailable = $("reportList").querySelectorAll(".report-off input:checked").length;
+    if (unavailable) addRow("Access", `Last check found ${unavailable} selected report`
+      + (unavailable === 1 ? "" : "s") + " unavailable on this site.", { warn: true });
     addRow("Routes", pfRoutesSummary());
     addRow("Saves to", `output\\${pfTodayRunFolder()}\\`, { path: true, title: true });
     if ($("fastMode").checked) addRow("Mode", `Fast — ${$("fastWorkers").value} browsers at once`);
   } else if (tab === "everything") {
-    $("preflightTitle").textContent = "Ready to refresh";
+    $("preflightTitle").textContent = "Refresh summary";
     const reps = $("batchReportList").querySelectorAll("input:checked").length;
     const envs = $("batchEnvList").querySelectorAll("input:checked").length;
     addRow("Reports", `${reps} report type${reps === 1 ? "" : "s"}`, { warn: reps === 0 });
     addRow("Targets", `${envs} environment${envs === 1 ? "" : "s"}`, { warn: envs === 0 });
     addRow("Saves to", $("batchDest").textContent || "—", { path: true, title: true });
   } else if (tab === "consolidate") {
-    $("preflightTitle").textContent = "Ready to consolidate";
+    $("preflightTitle").textContent = S.consBlocked ? "Consolidate output" : "Ready to consolidate";
     const r = $("consList").querySelector(".option-row.checked .option-name");
     addRow("Report", r ? r.textContent : "—", { title: true });
-    // Dropped-input reports (TSN / TSMIS Highway Log PDF) read from their input
-    // folder, not a dated export run, so the "From" is that folder, not a day.
-    if (S.consDropped) addRow("From", S.consInputDir || "input folder", { path: true, title: true });
-    else addRow("From", $("selDay").value || "Newest run");
-    addRow("Saves to", $("consDest").textContent || "—", { path: true, title: true });
+    if (S.consBlocked) addRow("From", S.consBlocked, { warn: true });
+    else {
+      // Only the TSN district PDFs use a fixed input folder.
+      if (S.consDropped) addRow("From", S.consInputDir || "input folder", { path: true, title: true });
+      else addRow("From", $("selDay").value || LEGACY_DAY_LABEL);
+      addRow("Saves to", $("consDest").textContent || "—", { path: true, title: true });
+    }
   } else if (tab === "compare") {
-    $("preflightTitle").textContent = "Ready to compare";
+    const start = $("btnStartCompare");
+    $("preflightTitle").textContent = start.disabled ? "Compare reports" : "Ready to compare";
     const t = $("compareList").querySelector(".option-row.checked .option-name");
     addRow("Type", t ? t.textContent : "—", { title: true });
     if (compareKind() === "folders") {
@@ -273,6 +286,7 @@ function renderPreflight() {
     if ($("cmpWantValues").checked) outs.push("Values");
     if ($("cmpWantFormulas").checked) outs.push("Live formulas");
     addRow("Output", outs.join(" + ") || "Pick at least one", { warn: !outs.length });
+    if (start.disabled && start.title) addRow("Next", start.title, { warn: true });
   } else {
     // Settings and the ArcGIS tab's non-matrix sub-tabs share this card; each
     // gets its own words (the ArcGIS tab used to be told to "adjust settings").
@@ -329,6 +343,10 @@ async function chooseRoutes() {
 }
 
 async function startExport() {
+  return withSavedSite(startSelectedExport);
+}
+
+async function startSelectedExport() {
   const reports = selectedReportKeys();
   if (!reports.length) {
     showMessage("info", "Pick a report", "Tick at least one report to export.");
@@ -341,17 +359,6 @@ async function startExport() {
       showMessage("error", "Check routes", res.error + "\n\nExample: 5, 99, 101");
       return;
     }
-  }
-  const st = S.st;
-  if (!st.authed && !st.device_ok) {
-    const go = await showConfirm({
-      title: "No saved login",
-      message: "There's no saved login yet.\n\nStart the export anyway? On Caltrans PCs it can sign in "
-        + "automatically using Microsoft Edge and this PC's Windows account.\n\n"
-        + "(If automatic sign-in isn't available, the export will stop and ask you to log in.)",
-      confirmLabel: "Start anyway",
-    });
-    if (!go) return;
   }
   const fast = $("fastMode").checked;
   const workers = fast ? parseInt($("fastWorkers").value, 10) || S.init.fast.default : 1;

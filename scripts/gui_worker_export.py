@@ -7,10 +7,12 @@ gui_worker re-exports these so every existing import keeps working.
 """
 import base64
 import dataclasses
+import hashlib
 import logging
 import os
 import shutil
 import threading
+from functools import partial
 from pathlib import Path
 
 import artifact_store
@@ -22,10 +24,12 @@ from common import (ROUTES, AuthError, BrowserNotFoundError, PreflightError,
                     ReportUnavailableError, SiteUnreachableError,
                     DATA_SOURCE_LABELS,
                     ENVIRONMENT_LABELS, get_site, set_site)
+from errors import AccessDeniedError, SavedSignInError, WrongSiteError
+from auth_nav import has_valid_auth, reject_saved_signin
 from events import Events
 from exporter import run_export, run_export_combined, _wait_while_paused
 from paths import env_tagged_filename, output_run_dir
-from site_target import HOST_MAIN, host_kind_for
+from site_target import HOST_MAIN, combo_url, host_kind_for
 
 log = logging.getLogger("tsmis.gui")
 
@@ -110,6 +114,7 @@ class ExportWorker(threading.Thread):
         self.pause = pause_event or threading.Event()    # B1: between-route hold
         self.auto_consolidate = bool(auto_consolidate)   # B2: combine after each
         self.out_base = Path(out_base) if out_base else None   # B3: always-current dest base
+        self._batch_checkpoint = None        # only Export Everything may skip a disabled report
         # CMP-AUD-091: the by-day matrix captures its RUN DATE at dispatch and passes
         # it here, so every step (and any coalesced editions) writes into THAT day's
         # dated run folder rather than each independently re-resolving "today" — a
@@ -141,13 +146,26 @@ class ExportWorker(threading.Thread):
         # (request_screenshot), drained by the engine threads — hence the lock.
         self._shot_lock = threading.Lock()
         self._shot_requests = set()
+        self._preview_count = min(self.workers or 1, self._total)
 
     def request_screenshot(self, worker_no):
         """GUI thread: ask browser `worker_no` (1-based) for a live screenshot.
         Answered via a ('preview_shot', ...) message at the worker's next safe
         poll point (≤ ~5 s during a report wait)."""
         with self._shot_lock:
-            self._shot_requests.add(int(worker_no))
+            if type(worker_no) is not int or not 1 <= worker_no <= self._preview_count:
+                return False
+            self._shot_requests.add(worker_no)
+            return True
+
+    def _set_preview_count(self, count):
+        """End any screenshots that can no longer arrive after a handoff."""
+        with self._shot_lock:
+            self._preview_count = count
+            lost = {n for n in self._shot_requests if n > count}
+            self._shot_requests.difference_update(lost)
+        for n in lost:
+            self.q.put(("preview_shot", (n, "", "That browser has finished.", "")))
 
     def _shot_wanted(self, worker_no):
         """Engine threads: one request = one screenshot."""
@@ -357,28 +375,25 @@ class ExportWorker(threading.Thread):
             try:
                 if self.out_base is not None:
                     self._require_store_lease("export write")
-                if len(group) == 1 and fast:
-                    from exporter_parallel import run_export_parallel  # lazy
-                    _o, _s, run_spec, run_dir = preps[0]
-                    edition_results = [run_export_parallel(
-                        run_spec, events, workers=self.workers, routes=self.routes, out_dir=run_dir)]
-                elif len(group) == 1:
-                    _o, _s, run_spec, run_dir = preps[0]
-                    edition_results = [run_export(
-                        run_spec, events, routes=self.routes, out_dir=run_dir)]
-                elif fast:
-                    # Coalesced fast mode (v0.32.0): N browsers, each route
-                    # generated once with every edition saved off that render.
-                    from exporter_parallel import run_export_parallel_combined  # lazy
-                    edition_results = run_export_parallel_combined(
-                        [p[2] for p in preps], events, workers=self.workers,
-                        routes=self.routes, out_dirs=[p[3] for p in preps])
-                else:
-                    # Coalesced: generate each route once, save every edition.
-                    edition_results = run_export_combined(
-                        [p[2] for p in preps], events, routes=self.routes,
-                        out_dirs=[p[3] for p in preps])
-            except Exception:
+                try:
+                    edition_results = self._export_group(group, preps, events, fast)
+                except SavedSignInError:
+                    # All fast browsers are still unopened at this boundary.
+                    # Retry this group once in the same stage, before any route
+                    # writes, with the ordinary one-browser device sign-in.
+                    if events.is_cancelled():
+                        raise
+                    reject_saved_signin()
+                    self._set_preview_count(1)
+                    self.q.put(("signin_status", (get_site(), "device", "trying", 1)))
+                    events.on_log("The saved sign-in did not work. Trying Microsoft "
+                                  "Edge with this PC’s work account in one browser…")
+                    fast = False
+                    edition_results = self._export_group(group, preps, events, fast)
+                if self._batch_checkpoint and len(edition_results) != len(group):
+                    raise PreflightError("The export returned an incomplete set of report editions. "
+                                         "Previous files were kept.")
+            except Exception as exc:
                 # A crash must NOT cost the last-good copy: drop every staging dir,
                 # leave the live folders as they were, let the caller handle it.
                 for _o, stage_dir, _rs, _rd in preps:
@@ -388,10 +403,69 @@ class ExportWorker(threading.Thread):
                                 stage_dir, "crashed-export staging cleanup")
                         except owned_dir.OwnershipError as e:
                             log.warning("store staging cleanup skipped: %s", e)
+                if self._batch_checkpoint and isinstance(exc, ReportUnavailableError):
+                    # Only a positively identified disabled site option. An
+                    # ambiguous/missing menu item is still a preflight failure.
+                    self._batch_checkpoint(group, unavailable=exc)
+                    continue
                 raise
+            checkpoints = []
             for spec, (out_dir, stage_dir, _rs, _rd), result in zip(group, preps, edition_results):
+                binding = self._stage_binding(stage_dir) if self._batch_checkpoint and stage_dir else None
                 self._finish_edition(spec, result, out_dir, stage_dir, events, results)
+                if self._batch_checkpoint:
+                    checkpoints.append((spec, result, binding[1] if binding else None))
+            # A failed manifest write must not strand the second edition in
+            # staging. Finish both swaps/cleanups before persisting either.
+            for spec, result, identity in checkpoints:
+                self._batch_checkpoint([spec], result, identity)
         return results
+
+    def _export_group(self, group, preps, events, fast):
+        # Keep the activity strip and the two sign-in indicators in sync
+        # when a fast batch falls back to one Edge browser for this target.
+        def report(method, status="ok"):
+            workers = min(self.workers, self._total) if fast and method == "file" else 1
+            self._set_preview_count(workers)
+            self.q.put(("signin_status", (get_site(), method, status, workers)))
+
+        events.on_signin = report
+        try:
+            return self._dispatch_export(group, preps, events, fast)
+        except (SiteUnreachableError, AccessDeniedError, WrongSiteError, AuthError) as exc:
+            if not events.is_cancelled():
+                method = "file" if has_valid_auth() else "device"
+                if isinstance(exc, SavedSignInError):
+                    method = "file"
+                status = ("unreachable" if isinstance(exc, SiteUnreachableError)
+                          else "denied" if isinstance(exc, AccessDeniedError)
+                          else "wrong_site" if isinstance(exc, WrongSiteError)
+                          else "no_signin")
+                report(method, status)
+            raise
+
+    def _dispatch_export(self, group, preps, events, fast):
+        if len(group) == 1 and fast:
+            from exporter_parallel import run_export_parallel  # lazy
+            _o, _s, run_spec, run_dir = preps[0]
+            return [run_export_parallel(
+                run_spec, events, workers=self.workers, routes=self.routes, out_dir=run_dir)]
+        if len(group) == 1:
+            _o, _s, run_spec, run_dir = preps[0]
+            return [run_export(
+                run_spec, events, routes=self.routes, out_dir=run_dir)]
+        elif fast:
+            # Coalesced fast mode (v0.32.0): N browsers, each route
+            # generated once with every edition saved off that render.
+            from exporter_parallel import run_export_parallel_combined  # lazy
+            return run_export_parallel_combined(
+                [p[2] for p in preps], events, workers=self.workers,
+                routes=self.routes, out_dirs=[p[3] for p in preps])
+        else:
+            # Coalesced: generate each route once, save every edition.
+            return run_export_combined(
+                [p[2] for p in preps], events, routes=self.routes,
+                out_dirs=[p[3] for p in preps])
 
     def _prep_edition(self, spec):
         """Prep ONE report edition's output: the live `<dest>/<src-env>/<subdir>`
@@ -519,6 +593,34 @@ class ExportWorker(threading.Thread):
         shutil.rmtree(stage_dir)
         self._forget_stage(stage_dir)
 
+    def _batch_routes_present(self, spec, result, stage_dir):
+        """A recovery pass that stopped early may have saved files but no
+        remaining failed routes. Require every requested route to be accounted
+        for, and every reported save to be in this stage, before promotion."""
+        recorded = dict(result.per_route)
+        if (set(recorded) != set(self.routes) or len(recorded) != len(result.per_route)
+                or set(recorded.values()) - {"saved", "empty"}):
+            return False
+        expected = {env_tagged_filename(spec.filename(route), self.out_base.name)
+                    for route, status in recorded.items() if status == "saved"}
+        present = set()
+        try:
+            with os.scandir(stage_dir) as entries:
+                for entry in entries:
+                    if not artifact_store.is_report_data_file(entry.name):
+                        continue
+                    # Do not filter a broken file out of the comparison. Even
+                    # a zero-byte file for an "empty" route would replace the
+                    # last good store along with the successfully saved routes.
+                    if (entry.name not in expected or not entry.is_file(follow_symlinks=False)
+                            or not entry.stat(follow_symlinks=False).st_size):
+                        return False
+                    present.add(entry.name)
+        except OSError as e:
+            log.warning("batch: could not verify staging for %s: %s", spec.subdir, e)
+            return False
+        return len(expected) == result.saved and present == expected
+
     def _finish_edition(self, spec, result, out_dir, stage_dir, events, results):
         """Post-process one finished edition: decide completion, promote or discard
         the staging (store refresh), set the artifact, append (spec, result), and B2
@@ -537,6 +639,11 @@ class ExportWorker(threading.Thread):
             result.completion = outcome.FAILED
         else:
             result.completion = outcome.run_completion(result, cancelled=cancelled)
+        if (in_store and self._batch_checkpoint and result.completion == outcome.COMPLETE
+                and not self._batch_routes_present(spec, result, stage_dir)):
+            result.completion = outcome.PARTIAL
+            events.on_log(f"  {spec.label} did not account for all routes or files. "
+                          "Previous files were kept. Resume to retry.")
         promoted = False
         # P2-A04: a prior store counts only if it's a USABLE store (holds an artifact).
         if in_store:
@@ -613,19 +720,17 @@ class ExportWorker(threading.Thread):
 
 class BatchWorker(threading.Thread):
     """B3 "Export Everything": run selected report types across selected
-    environments, sequentially, reusing the proven export engine. Each
-    environment is exported into its normal run folder (output/<date src-env>/
-    <report>/) by reusing ExportWorker._run_specs, so resume/idempotency, fast
-    mode, pause (B1) and auto-consolidate (B2) all come for free.
+    environments, sequentially, into the user's always-current store.
+    Reuse ExportWorker._run_specs so staging, promotion, fast mode, pause
+    and auto-consolidation follow the same rules as other store refreshes.
 
     Per-env targeting uses the PROCESS-GLOBAL common.set_site (NOT
     set_thread_site): the batch is a single sequential orchestrator and the
     single-task gate guarantees no other export runs, so mutating the global is
     safe — and the user's original selection is restored when the batch ends.
     (set_thread_site is only for the parallel env-scanner, where several browsers
-    target different environments at once.) Progress is persisted after every
-    environment, so a batch survives an app restart and resumes at the next
-    pending environment.
+    target different environments at once.) Progress is persisted by report
+    edition so a resume retries only missing or unverified promotions.
 
     Posts ("batch_progress", dict) before each environment and ("batch_done",
     dict) at the end; the per-report log/progress/worker_status come from the
@@ -636,6 +741,7 @@ class BatchWorker(threading.Thread):
     def __init__(self, manifest, queue, cancel_event, skip_event, pause_event):
         super().__init__(daemon=True, name="batch")
         self.manifest = manifest
+        self.on_worker = None
         self.q = queue
         self.cancel = cancel_event
         self.skip = skip_event
@@ -679,130 +785,194 @@ class BatchWorker(threading.Thread):
             })
         return views
 
+    @staticmethod
+    def _proof(base, key, target, identity=None, expected_count=None):
+        """Bind an actual promotion to the same edition, site address, owned
+        directory and file contents. A removed, replaced or unreadable report
+        has no proof. Verification runs on this worker, never at GUI startup."""
+        if not base:
+            return None
+        folder = base / key
+        try:
+            lease = owned_dir.require_existing_owned_dir_lease(base, kind="store")
+            identity = identity or owned_dir.directory_identity(folder)
+            if (not identity or not lease.is_safe_descendant(folder, directory_identity=identity)
+                    or not owned_dir.is_plain_directory_tree(folder, identity)
+                    or not artifact_store.is_usable_store(folder)):
+                return None
+            if expected_count is not None:
+                with os.scandir(folder) as files:
+                    count = sum(1 for f in files if artifact_store.is_report_data_file(f.name)
+                                and f.is_file(follow_symlinks=False))
+                if count != expected_count:
+                    return None
+            fingerprint = artifact_store.fingerprint(folder)
+            if (fingerprint == artifact_store._UNREADABLE
+                    or not lease.is_safe_descendant(folder, directory_identity=identity)):
+                return None
+        except (OSError, owned_dir.OwnershipError) as e:
+            log.info("batch: cannot verify %s (%s)", folder, e)
+            return None
+        # Save no URL or credentials from a custom address in the manifest.
+        record = (target, os.path.normcase(os.path.abspath(folder)),
+                  lease.identity, identity, fingerprint)
+        return hashlib.sha256(repr(record).encode("utf-8")).hexdigest()
+
+    def _recheck(self, step, specs, base):
+        # An old v1/v2 "done" environment has no per-report checkpoints. It
+        # keeps its original meaning. An old pending one retries every report.
+        if "promoted" not in step:
+            return
+        src, env = step["src"], step["env"]
+        target = combo_url(src, env)
+        saved = step["promoted"]
+        current = {}
+        for spec in specs:
+            if self.cancel.is_set():
+                return
+            key = spec.subdir
+            if saved.get(key) and saved[key] == self._proof(base, key, target):
+                current[key] = saved[key]
+        if current != saved or (step["status"] == "done" and len(current) != len(specs)):
+            self.q.put(("log", f"  {src}-{env}: some saved exports or the site changed. "
+                               "Those reports will be refreshed."))
+            step["status"] = "pending"
+            batch_manifest.record_progress(self.manifest, step, current, step.get("unavailable", []))
+
+    def _checkpoint(self, step, base, target, group, result=None, identity=None, unavailable=None):
+        src, env = step["src"], step["env"]
+        promoted = dict(step.get("promoted", {}))
+        missing = set(step.get("unavailable", []))
+        if unavailable is not None:
+            missing.update(s.subdir for s in group)
+            self.q.put(("log", f"  {src}-{env} · {_group_label(group)} skipped. "
+                               f"{unavailable}{_dev_site_hint(unavailable, src, env)} "
+                               "Previous files are unchanged. Resume retries this report."))
+        else:
+            key = group[0].subdir
+            missing.discard(key)
+            if result.completion == outcome.COMPLETE and result.artifact == outcome.PROMOTED:
+                proof = self._proof(base, key, target, identity, result.saved) if identity else None
+                if proof and combo_url(src, env) == target:
+                    promoted[key] = proof
+                else:
+                    self.q.put(("log", f"  {src}-{env} · {group[0].label}: saved files could "
+                                       "not be verified. Resume will retry this report."))
+        if promoted != step.get("promoted", {}) or missing != set(step.get("unavailable", [])):
+            batch_manifest.record_progress(self.manifest, step, promoted, missing)
+
     def run(self):
+        # The pump may immediately dispatch the next queued job on receipt
+        # of a terminal. Restore the user's target *before* publishing it.
+        try:
+            original = get_site()
+            try:
+                terminal = self._run_batch()
+            finally:
+                set_site(*original)
+        except (AuthError, BrowserNotFoundError, SiteUnreachableError) as e:
+            log.warning("batch stopped: %s: %s", type(e).__name__, e)
+            terminal = ("error", ("auth" if isinstance(e, AuthError) else "general", str(e)))
+        except OSError as e:
+            log.exception("batch progress could not be saved")
+            terminal = ("error", ("general", f"Could not save Export Everything progress "
+                                   f"({type(e).__name__}). Check the destination and free space."))
+        except Exception as e:
+            log.exception("batch worker crashed")
+            terminal = ("error", ("general", f"Export Everything stopped ({type(e).__name__})."))
+        self.q.put(terminal)
+
+    def _run_batch(self):
         specs = self._specs()
         steps = self.manifest.get("steps", [])
-        fast = self.manifest.get("fast", False)
-        workers = self.manifest.get("workers", 1) if fast else 1
+        workers = self.manifest.get("workers", 1) if self.manifest.get("fast") else 1
         auto = self.manifest.get("auto_consolidate", False)
         dest = self.manifest.get("dest")
         pause_sink = Events(is_paused=self.pause.is_set,
                             is_cancelled=self.cancel.is_set)
         total = len(steps)
-        done = sum(1 for s in steps if s.get("status") == "done")
+        # Validate the entire saved selection BEFORE consulting any progress.
+        # A disabled application key is not a greyed option on the live site.
         if self._invalid_keys() or not specs:
-            # The saved selection can't be honored as-is — one or more report keys
-            # are unknown/disabled/duplicate, or none resolve (e.g. after an upgrade
-            # or registry change). Per §C.5 this is ALL-OR-NOTHING: abort WITHOUT
-            # marking any environment done (a narrower batch would silently drop the
-            # user's pending selection) and WITHOUT clearing the manifest (it stays
-            # resumable/discardable). Emit exactly ONE terminal — the user-visible
-            # `error`, mirroring the AuthError path — never a second `batch_done`
-            # (CT-10: one terminal per outcome; a stray second terminal could clobber
-            # an already-dispatched successor pre-P7a).
-            self.q.put(("log", "  This Export Everything batch can't run: one or more "
-                               "of its saved report types are no longer available."))
-            self.q.put(("error", ("general",
-                        "This Export Everything batch can't run — one or more of its "
-                        "saved report types are no longer available. Discard it and "
-                        "start a fresh Export Everything.")))
-            return
-        original = get_site()
-        try:
-            for step in steps:
-                if step.get("status") == "done":
-                    continue
-                _wait_while_paused(pause_sink)          # B1: hold between envs
-                if self.cancel.is_set():
-                    break
-                src, env = step["src"], step["env"]
-                set_site(src, env)
-                self.q.put(("batch_progress", {
-                    "src": src, "env": env,
-                    "label": f"{DATA_SOURCE_LABELS.get(src, src)} / "
-                             f"{ENVIRONMENT_LABELS.get(env, env)}",
-                    "done": done, "total": total,
-                    "steps": self._step_views(src, env)}))
-                self.q.put(("log", ""))
-                self.q.put(("log", f"========== {src.upper()}-{env.upper()}  "
-                                   f"({done + 1} of {total}) =========="))
-                out_base = (Path(dest) / f"{src}-{env}") if dest else None
-                ew = ExportWorker(specs, self.q, self.cancel, self.skip,
-                                  workers=workers, routes=None,
-                                  pause_event=self.pause, auto_consolidate=auto,
-                                  out_base=out_base)
-                crashed = False
-                results = []
-                try:
-                    ew._run_specs(ew._build_events(), results)
-                except (AuthError, BrowserNotFoundError) as e:
-                    # Every environment would hit this — stop and keep the
-                    # manifest so the user can fix the cause and resume.
-                    log.warning("batch stopped on %s-%s: %s: %s", src, env,
-                                type(e).__name__, e)
-                    self.q.put(("error",
-                                ("auth" if isinstance(e, AuthError) else "general",
-                                 str(e))))
-                    return                              # finally restores the site
-                except SiteUnreachableError as e:
-                    # The network, not this environment: every one left would
-                    # fail the same way. Stop once with the reason (it is
-                    # user-safe by contract) and keep the batch resumable,
-                    # instead of six "stopped unexpectedly" lines.
-                    log.warning("batch stopped on %s-%s: %s: %s", src, env,
-                                type(e).__name__, e)
-                    self.q.put(("error", ("general", str(e))))
-                    return                              # finally restores the site
-                except PreflightError as e:
-                    # The site answered but this environment could not run —
-                    # most often a report greyed out there. Say WHY (the message
-                    # is user-safe by contract); the old line only named the
-                    # exception class and sent the reader to the log file.
-                    crashed = True
-                    log.warning("batch: %s-%s stopped: %s: %s", src, env,
-                                type(e).__name__, e)
-                    self.q.put(("log", f"  {src}-{env} stopped: {e}"
-                                       f"{_dev_site_hint(e, src, env)}"))
-                    self.q.put(("log", "  Leaving it pending and moving on. Resume would "
-                                       "stop at the same place: to finish this "
-                                       "environment, Discard the batch, un-tick that "
-                                       "report under Report types and start again."))
-                except Exception as e:
-                    crashed = True
-                    log.exception("batch: %s-%s crashed", src, env)
-                    self.q.put(("log", f"  {src}-{env} stopped unexpectedly "
-                                       f"({type(e).__name__}); leaving it pending and "
-                                       "moving on (details in the log)."))
-                if self.cancel.is_set():
-                    break
-                if crashed:
-                    continue                            # leave pending for a resume
-                # §C.1 + P2-B01: mark an environment DONE only when every selected report
-                # was actually PROMOTED (completion=complete AND the store swap succeeded).
-                # A partial / no_data / failed report, a short result set, OR a complete
-                # report whose promotion FAILED (locked/crash, artifact=previous_preserved)
-                # leaves the env PENDING so a resume re-pulls it — last-good is intact.
-                bad = [s.label for s, r in results
-                       if getattr(r, "artifact", None) != outcome.PROMOTED]
-                if len(results) == len(specs) and not bad:
-                    step["status"] = "done"
-                    batch_manifest.mark_done(self.manifest, src, env)
-                    done += 1
-                else:
-                    miss = bad or [s.label for s in specs[len(results):]]
-                    self.q.put(("log", f"  {src}-{env}: left PENDING — "
-                                       f"{len(miss)} report(s) not complete "
-                                       f"({', '.join(miss) or 'none ran'}); kept last-good. "
-                                       "Resume to retry."))
-            complete = batch_manifest.is_complete(self.manifest)
-            batch_completion = (outcome.CANCELLED if self.cancel.is_set()
-                                else outcome.COMPLETE if complete else outcome.PARTIAL)
-            self.q.put(("batch_done", {
-                "done": done, "total": total,
-                "cancelled": self.cancel.is_set(),
-                "complete": complete, "completion": batch_completion}))
-        finally:
-            set_site(*original)
+            return ("error", ("general",
+                    "This Export Everything batch can't run — one or more of its "
+                    "saved report types are no longer available. Discard it and "
+                    "start a fresh Export Everything."))
+        pairs = [(s.get("src"), s.get("env")) for s in steps]
+        if (not pairs or len(set(pairs)) != total or
+                any(src not in DATA_SOURCE_LABELS or env not in ENVIRONMENT_LABELS
+                    for src, env in pairs)):
+            return ("error", ("general", "This batch contains an invalid environment. "
+                              "Discard it and start a fresh Export Everything."))
+        if not batch_manifest.valid_destination(dest):
+            return ("error", ("general", "The saved batch has an invalid destination. "
+                              "Choose a local folder and start a new Export Everything."))
+        bases = [Path(dest) / f"{src}-{env}" for src, env in pairs]
+        for step, base in zip(steps, bases):
+            self._recheck(step, specs, base)
+        done = sum(1 for s in steps if s.get("status") == "done")
+        for index, (step, base) in enumerate(zip(steps, bases), 1):
+            if step.get("status") == "done":
+                continue
+            _wait_while_paused(pause_sink)
+            if self.cancel.is_set():
+                break
+            src, env = step["src"], step["env"]
+            pending = [s for s in specs if s.subdir not in step.get("promoted", {})]
+            set_site(src, env)
+            self.q.put(("batch_progress", {
+                "src": src, "env": env,
+                "label": f"{DATA_SOURCE_LABELS[src]} / {ENVIRONMENT_LABELS[env]}",
+                "done": done, "position": index, "total": total, "steps": self._step_views(src, env)}))
+            self.q.put(("log", f"========== {src.upper()}-{env.upper()}  "
+                               f"({index} of {total}) =========="))
+            if len(pending) < len(specs):
+                self.q.put(("log", f"  Verified {len(specs) - len(pending)} saved report(s). "
+                                   f"{len(pending)} left to export."))
+            ew = ExportWorker(pending, self.q, self.cancel, self.skip,
+                              workers=workers, routes=None, pause_event=self.pause,
+                              auto_consolidate=auto, out_base=base)
+            ew._batch_checkpoint = partial(self._checkpoint, step, base, combo_url(src, env))
+            results = []
+            try:
+                if pending:
+                    if self.on_worker:
+                        self.on_worker(ew)
+                    try:
+                        ew._run_specs(ew._build_events(), results)
+                    finally:
+                        if self.on_worker:
+                            self.on_worker(None)
+                            ew._set_preview_count(0)
+            except (AuthError, BrowserNotFoundError, SiteUnreachableError, OSError):
+                raise  # the same problem would affect later environments
+            except (PreflightError, owned_dir.OwnershipError) as e:
+                log.warning("batch: %s-%s stopped: %s: %s", src, env, type(e).__name__, e)
+                self.q.put(("log", f"  {src}-{env} stopped: {e} "
+                                   "Unfinished reports remain pending."))
+                continue
+            except Exception as e:
+                log.exception("batch: %s-%s crashed", src, env)
+                self.q.put(("log", f"  {src}-{env} stopped unexpectedly "
+                                   f"({type(e).__name__}). Unfinished reports remain pending."))
+                continue
+            if self.cancel.is_set():
+                break
+            # Only a verified store promotion can complete a batch report.
+            completed = set(step.get("promoted", {}))
+            missing = [s.label for s in specs if s.subdir not in completed]
+            if not missing:
+                batch_manifest.mark_done(self.manifest, src, env)
+                done += 1
+            else:
+                self.q.put(("log", f"  {src}-{env}: {len(missing)} report(s) pending "
+                                   f"({', '.join(missing)}). Resume to retry."))
+        complete = batch_manifest.is_complete(self.manifest)
+        cancelled = self.cancel.is_set()
+        completion = (outcome.CANCELLED if cancelled
+                      else outcome.COMPLETE if complete else outcome.PARTIAL)
+        return ("batch_done", {"done": done, "total": total, "cancelled": cancelled,
+                               "complete": complete, "completion": completion})
 
 
 class ConsolidateWorker(threading.Thread):

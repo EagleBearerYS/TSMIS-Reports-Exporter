@@ -507,14 +507,16 @@ field-driven hotfixes, so "enterprise-ready" now cuts as **v0.18.5** (see
 
 ## Releasing — push a `v*` tag
 
-Bump `version.py` first (v0.18.0 sets it; the tag must be `v<__version__>`); nothing is
-published if any gate fails.
+Bump `version.py` first. The tag must be `v<__version__>` and the matching
+section must exist in `CHANGELOG.md`. Run the [offline checks](verification-and-testing.md)
+in the build environment. The release workflow repeats the suite before building.
+Keep user data, logs and browser profiles out of every artifact.
 
-> **Version line:** use a PATCH release for field fixes on the current `0.35.x`
+> **Version line:** use a PATCH release for field fixes on the current `0.58.x`
 > line. Do not open a new minor without asking the owner.
 
 ```
-git push origin refs/tags/v0.14.2
+git push origin refs/tags/v0.58.3
 ```
 
 > **GOTCHA — tag/branch name collision:** the working convention names release
@@ -559,6 +561,12 @@ Uses `actions/checkout@v5` + `actions/setup-python@v6` (the older v4/v5 warned o
 the June 16, 2026 GitHub-runner Node-24 switch).
 
 ---
+
+Verify the published release contains all three ZIP files and their three
+checksums. Compare each downloaded ZIP to its sidecar and confirm the standard
+and with-browser variants launch their frozen self-tests. Announce the
+original release archive. A used copy can contain local session material.
+The [field checklist](work-pc-validation.md) covers managed-PC acceptance.
 
 ## Website (`gh-pages`)
 

@@ -8,6 +8,31 @@ verification loops; it links out for the regression-lock internals
 ([comparison-engine.md](comparison-engine.md)) and CI mechanics
 ([build-and-release.md](build-and-release.md)).
 
+## Distribution checks added in v0.58.3
+
+Run `build\.venv\Scripts\python.exe build\run_checks.py -j 4 -k` in the pinned
+build environment, plus `python -m ruff check scripts`. The direct Excel writer
+fixture needs the release environment without optional `lxml`. A different
+Python installation may exercise openpyxl's fallback instead. Run the new
+checks directly when investigating one area.
+
+| Check under `build/` | Regression it covers |
+|---|---|
+| `check_signin_readiness.py` | Session shape and expiry, Edge fallback and cancellation, first-click export, site changes, address presets, settings locks and browser indicators |
+| `check_gui_launch.py` and `check_page_server_backlog.py` | One GUI per data root, independent maintenance modes and owned loopback listener |
+| `check_gui_readiness.py` | Empty grids, missing inputs, file/day labels, overwrites and ArcGIS readiness |
+| `check_batch_resume.py` | Prior files, incomplete stages, per-report proofs, Resume, unavailable reports and target changes |
+| `check_persistence.py` | Windows identity, atomic session writes, unusable captures, failures and permission fallback |
+| `check_three_counts.py` | Workbook-bound Three Days and Three-way counts and untrusted legacy results |
+| `check_compare_representation_class.py` | Unicode letter and number changes cannot be classified as punctuation alone |
+| `check_tsn_freshness.py` | Copied workbook timestamps and content, source and publication guards |
+| `check_comparison_coverage.py` | Registry counts and the [coverage table](comparison-coverage.md). Use `--json` to inspect the exact keys. |
+
+For visual review, run `tools/ui_walk.py` in both themes, including the
+910 × 512 high-DPI layout, then regenerate the release images with
+`tools/screenshots.py`. These use the local preview. See the
+[work-PC checklist](work-pc-validation.md) for real authentication and report data.
+
 ## The core fact: there is no test framework
 
 There is **no pytest / unittest suite, no coverage tooling**. "True"

@@ -18,6 +18,7 @@ Policy ("portable by default, never break"):
 import os
 import re
 import sys
+import tempfile
 from datetime import date
 from pathlib import Path
 
@@ -30,13 +31,17 @@ def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
+def probe_writable(directory: Path) -> None:
+    """Check create/write/delete with a unique, exclusively created file."""
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".tsmis-probe-") as probe:
+        probe.write(b"ok")
+
+
 def _writable(directory: Path) -> bool:
     """True if we can create a file in `directory` (creating it if needed)."""
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        probe = directory / f".write_test-{os.getpid()}"   # pid-unique: concurrent launches must not race
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
+        probe_writable(directory)
         return True
     except OSError:
         return False

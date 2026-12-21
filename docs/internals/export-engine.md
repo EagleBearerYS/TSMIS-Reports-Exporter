@@ -24,9 +24,9 @@ exporter.run_export(spec, events, *, routes, timeout_ms, retry_timeout_ms, out_d
   ├─ sync_playwright() as p
   ├─ new_authed_browser(p)                  (common)  saved session OR device mode
   ├─ navigate_with_auth(page)               (common)  drives the OAuth hop
-  ├─ require_signed_in(page, msg)           (common)  AuthError if not
-  ├─ require_site_params(page)              (common)  PreflightError on wrong env/src (Phase-3 backstop)
-  ├─ preflight(page, spec.label)            (common)  PreflightError if form wrong
+  ├─ _confirm_initial_signin(...)           sign-in and selected target checks
+  │    └─ require_site_params(page)          WrongSiteError on wrong env/src
+  ├─ preflight(page, spec.label, spec.data_value)     PreflightError if form wrong
   └─ for route in routes:
         _wait_while_paused(events)                    B1 hold between routes
         events.is_cancelled() -> break
@@ -64,7 +64,7 @@ The parallel engine substitutes its own `worker(idx)` for the `for route` loop b
    out_dir = (Path(out_dir) if out_dir
               else output_run_dir(src, env, host=host_kind(site_url)) / spec.subdir)
    ```
-   The default is the dated run folder `output/<YYYY-MM-DD src-env host-site>/<spec.subdir>/` — the site tag (v0.49.0) read from the address captured once at run start, which also fills the run report's Site column. The `out_dir` override is the B3 "always-current" batch destination — it writes straight into the caller's folder instead of a dated one (see [../architecture.md](../architecture.md) for the run-folder model).
+   The default is the dated run folder `output/<YYYY-MM-DD src-env host-site>/<spec.subdir>/`. The address captured at run start determines the site tag and the run report's Site column. For Export Everything, `out_dir` points at a fresh stage under the saved destination. Only the worker can promote that stage into the live folder. See [Architecture](../architecture.md) for the run-folder model.
 6. `RunResult(output_dir=str(out_dir))` is created (`exporter.py:541`). Note this carries `output_dir` as a **string**, while `out_dir` stays a `Path` for filesystem ops.
 7. Two `log.info` blocks (`exporter.py:546-548`) pin the full run context (label, route count, dest, resolved URL, auth state, both ceilings) so one uploaded log answers "what ran against what with which settings" — the heavy-logging contract.
 
@@ -73,9 +73,9 @@ The parallel engine substitutes its own `worker(idx)` for the `for route` loop b
 Everything runs inside `with sync_playwright() as p:` and a `try/finally` that **always** `browser.close()`s (`exporter.py:606-607`). Inside:
 
 1. `new_authed_browser(p)` returns `(browser, ctx, page)` (`exporter.py:554`). With a valid saved session it `launch_browser(p, headless=True, …)` + restores the storage_state (`common.py:1501-1503`). With no session it opens the persistent Edge device profile and returns `(ctx, ctx, page)` — the context **doubles** as the browser handle, and its `.close()` shuts the persistent browser (`common.py:1494-1495`).
-2. `navigate_with_auth(page)` (`common.py:449`) drives the OAuth round-trip (60 s budget, breadcrumbed). It raises `SiteUnreachableError` if `page.goto` fails (`common.py:471`).
-3. `require_signed_in(page, msg)` (`common.py:652`) raises `AuthError` if the post-auth UI never appeared.
-4. `preflight(page, spec.label)` (`common.py:741`) — see §6.
+2. A saved session uses `navigate_with_auth` with the cancel signal. The Edge device context has already navigated. A failed navigation raises `SiteUnreachableError`.
+3. `_confirm_initial_signin` checks the signed-in page and the requested source and environment. Before any routes start, rejection of a saved sign-in can raise `SavedSignInError`. The GUI can then retry the group once through Edge. See [Sign-in](../auth-and-signin.md).
+4. `preflight(page, spec.label, spec.data_value)` arms the report form. See §6.
 5. The route loop, then the retry pass.
 
 The retry pass is wrapped so an `AuthError` propagates (re-raised, `exporter.py:601-602`) but any **other** retry-pass exception is swallowed with a log line (`exporter.py:603-605`) — a retry-pass crash must not discard the main run's results.
@@ -96,6 +96,36 @@ For each `(i, route)` (1-based enumerate over `routes`):
 `_retry_failed_routes` runs **only if not cancelled** (`exporter.py:598`). Then, outside the playwright block, a single `log.info` summary line (`exporter.py:609`) and the auto-saved run report (`write_run_report` → `auto_report_path(spec.subdir, f"{src}-{env}")`, `exporter.py:616-624`). A run-report write failure is non-fatal (`exporter.py:623-624`). The function returns `result`.
 
 ---
+
+### 2.5 Export Everything and report-level recovery
+
+`gui_worker_export.BatchWorker` calls `ExportWorker._run_specs` once per
+environment with pending report editions. The worker coalesces editions of the
+same site report. Each gets its own `<src-env>/<report>.staging` directory.
+
+- Only a batch supplies `_batch_checkpoint`. If preflight raises
+  `ReportUnavailableError`, the worker discards the group's own stages, records
+  all affected keys as unavailable and continues with the next group. An
+  ambiguous selector or a changed form remains a preflight failure.
+- `_batch_routes_present` checks every requested route against the final
+  per-route records. A complete stage must account for every route exactly
+  once as saved or empty. It must contain the expected nonempty, environment-
+  tagged files. This catches interrupted recovery and missing files before
+  `_finish_edition` can replace a prior report.
+- `_finish_edition` promotes each complete edition under the ownership lease.
+  Auto-consolidation reads only a successful promotion. A coalesced group
+  finishes its swaps and cleanups before writing checkpoints, so a manifest
+  write failure cannot strand the other edition's staging directory.
+- `BatchWorker._proof` binds the site address, normalized folder path, store
+  and report directory identities, and `artifact_store.fingerprint` to the
+  saved report. `_recheck` verifies that binding for every recorded promotion
+  on resume. A missing file, an edit with unchanged size and timestamp or a
+  different site invalidates reuse. `_run_batch` validates the full list of
+  selected keys before looking at any checkpoint.
+
+See [Export Everything recovery](../engine-and-reliability.md#export-everything-recovery)
+for legacy manifest behavior and `build/check_batch_resume.py` for the offline
+store and interruption tests.
 
 ## 3. `_attempt_route` — one Generate→wait→save (`exporter.py:319`)
 
@@ -348,7 +378,9 @@ Layered on top of the sequential engine; the per-route mechanics are **imported*
 
 ### 10.2 Device-mode cap (`exporter_parallel.py:199-206`)
 
-If `not has_valid_auth()` and `n > 1`, **force `n = 1`** with a log line and a GUI message — the persistent Edge device profile can only be open in one browser at a time. Real parallelism requires a saved login.
+When `has_valid_auth()` is false, both parallel entry points log the fallback
+and call the serial engine. This keeps one Edge device profile in one browser
+and avoids a second sign-in just for preflight. See [Sign-in](../auth-and-signin.md).
 
 ### 10.3 `_preflight_once` (`exporter_parallel.py:137`)
 
@@ -387,7 +419,7 @@ Forwards `on_log` / `on_route` / `on_status` / screenshot seams / `is_paused` to
 
 Shared mutable state is only: the `work` queue, three `threading.Event`s (`stop`, `auth_failed`, `worker_crashed`), and `worker_results[]` (merged at the end — no locking on the hot path). After `t.start()`/`t.join()` for all threads:
 
-1. **Auth** (`:311-315`): `auth_failed` set ⇒ `raise AuthError(...)` so the driver clears the stale file and prompts re-login. Files already saved stay on disk (a re-run resumes).
+1. **Auth.** `auth_failed` propagates an `AuthError` after the join. A dated export can reuse saved route files. A batch keeps its previous live report and retries the unfinished edition on resume. See [Sign-in](../auth-and-signin.md).
 2. **Merge** (`:318-327`): sum `saved`, extend the lists and `per_route` from each `worker_results` entry into one `result`.
 3. **Reconcile** — the extracted `_reconcile_unaccounted(routes, result, out_dir, spec, events, *, cancelled, worker_crashed)` helper (Phase-3 fixes, locked by `check_parallel_reconcile.py`): a crashed/stopped worker can leave routes with **no recorded outcome** — the one it had in flight plus any it never reached.
    ```python
@@ -426,9 +458,9 @@ Two channel orders:
 | Class | Raised at | Recorded as |
 |---|---|---|
 | `SiteUnreachableError` (PreflightError) | `navigate_with_auth` when `page.goto` fails (`common.py:471`) | run aborts |
-| `AuthError` | `require_signed_in` (`common.py:658`); `_recover` via it; parallel after join (`exporter_parallel.py:315`) | never recorded failed; run ends cleanly, driver clears the file |
+| `AuthError` | `require_signed_in`, `_recover`, or the parallel engine after joining workers | Ends the run and reports a [sign-in problem](../auth-and-signin.md). |
 | `PreflightError` | `preflight` (`common.py:753,776`) | run aborts before the loop |
-| `ReportUnavailableError` (PreflightError) | `select_report` on `cs-disabled` (`report_nav.py:142`) | surfaced at preflight, before the loop |
+| `ReportUnavailableError` (PreflightError) | `select_report` on `cs-disabled` (`report_nav.py:142`) | A regular export stops. Export Everything skips the disabled group and records it for retry. |
 | `ReportError` | `report_error_text` non-empty in `_attempt_route` (`exporter.py:339`); `save_via_export_button` no-download + site error (`exporter.py:198`); `save_highway_log_pdf` layout-build failure (`exporter.py:234`) | `failed` (in seconds; one fast retry in the end-of-run pass) |
 | `EmptyExport` | `save_via_export_button` no-download + no site error (`exporter.py:202`) | `empty` (~60 s) |
 | `RunCancelled` | `wait_with_skip_option` (`common.py:857`); `_attempt_route` post-wait re-check (`exporter.py:336`) | not a failure; clean partial stop |

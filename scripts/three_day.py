@@ -268,7 +268,8 @@ class ThreeDayCounts:
         complete, well-formed shape (a reader then treats the cell as needing a
         rebuild). Every field is required and checked: a damaged sidecar must
         never raise into a snapshot, and never read as a smaller comparison."""
-        if not isinstance(data, dict) or data.get("version") != COUNTS_VERSION:
+        if (not isinstance(data, dict) or not _is_count(data.get("version"))
+                or data["version"] != COUNTS_VERSION):
             return None
         recs, cells, two = data.get("records"), data.get("cells"), data.get("two_day")
         differing, first_last = data.get("differing_records"), data.get("first_last")
@@ -283,29 +284,43 @@ class ThreeDayCounts:
         if not all(_is_count(v) for d in (recs, cells, two, differing)
                    for v in d.values()):
             return None
-        if not all(_count_map(v, CLASSES) for v in cols.values()):
+        if not all(_count_map(v, CLASSES) and sum(v.values()) == recs["all"]
+                   for v in cols.values()):
             return None
-        if not all(_count_map(v) for v in two_cols.values()):
+        if any(sum(v[k] for v in cols.values()) != cells[k] for k in CLASSES):
             return None
-        if not (set(_PAIR_FIELDS) <= set(first_last)
-                and all(_is_count(first_last[k]) for k in _PAIR_FIELDS)
-                and _count_map(first_last.get("column_diffs"))):
+        if not all(_count_map(v, cols) and sum(v.values()) == two[p]
+                   and all(n <= recs[p] for n in v.values()) for p, v in two_cols.items()):
+            return None
+        pairs = data.get("pairs")
+        if (not _valid_pair_counts(first_last, cols) or not isinstance(pairs, dict)
+                or set(pairs) != set(PAIRS)
+                or not all(_valid_pair_counts(v, cols) for v in pairs.values())):
             return None
         counted, quality = data.get("counted_columns"), data.get("pairing_quality")
         completion = data.get("completion")
         if (not _is_count(counted) or counted != len(cols)
                 or quality not in ("exact", "capped")
-                or completion not in (outcome.COMPLETE, outcome.PARTIAL)):
+                or completion not in (outcome.COMPLETE, outcome.PARTIAL)
+                or (quality == "capped" and completion != outcome.PARTIAL)):
             return None
-        return cls(records=dict(recs), cells=dict(cells),
-                   columns={c: dict(v) for c, v in cols.items()},
-                   two_day=dict(two),
-                   two_day_columns={p: dict(two_cols[p]) for p in TWO_DAY},
-                   differing_records=dict(differing),
-                   first_last={k: (dict(v) if isinstance(v, dict) else v)
-                               for k, v in first_last.items()},
-                   counted_columns=counted, pairing_quality=quality,
-                   completion=completion)
+        counts = cls(records=dict(recs), cells=dict(cells),
+                     columns={c: dict(v) for c, v in cols.items()},
+                     two_day=dict(two),
+                     two_day_columns={p: dict(two_cols[p]) for p in TWO_DAY},
+                     differing_records=dict(differing),
+                     first_last={k: (dict(v) if isinstance(v, dict) else v)
+                                 for k, v in first_last.items()},
+                     counted_columns=counted, pairing_quality=quality,
+                     completion=completion)
+        # Direct first-vs-last pairing can differ from the pairing through
+        # day two, but each must account for the same first and last records.
+        through = counts.through_middle()["1-3"]
+        if (not _valid_pair_counts(through, cols)
+                or any(through["paired"] + through[k] != first_last["paired"] + first_last[k]
+                       for k in ("only_earlier", "only_later"))):
+            return None
+        return counts if pairs == counts.pairs() else None
 
     def headline(self, days):
         """One line for the log and the result summary."""
@@ -327,6 +342,18 @@ def _count_map(v, keys=None):
     return (isinstance(v, dict) and all(isinstance(k, str) for k in v)
             and all(_is_count(n) for n in v.values())
             and (keys is None or set(v) == set(keys)))
+
+
+def _valid_pair_counts(pair, columns):
+    """Every changed column touches at most the number of differing records."""
+    if (not isinstance(pair, dict) or set(pair) != set(_PAIR_FIELDS) | {"column_diffs"}
+            or not all(_is_count(pair[k]) for k in _PAIR_FIELDS)
+            or not _count_map(pair["column_diffs"], columns)):
+        return False
+    per_column = pair["column_diffs"].values()
+    return (sum(per_column) == pair["differing_cells"]
+            and max(per_column, default=0) <= pair["differing_records"]
+            <= min(pair["paired"], pair["differing_cells"]))
 
 
 # --------------------------------------------------------------------------- #
@@ -648,13 +675,11 @@ def compute(sc, rows, events=None):
 # --------------------------------------------------------------------------- #
 # the entry points
 # --------------------------------------------------------------------------- #
-def read_counts(path):
+def read_counts(path, *, generation=None):
     """The published counts of a three-day workbook, or None when its outcome
     sidecar is missing, untrusted or no longer describes the file."""
-    record = consolidation_meta.read_outcome(path)
-    if record is None or not record.trusted or not record.current:
-        return None
-    return ThreeDayCounts.from_dict(consolidation_meta.read_extra(path, SIDECAR_KEY))
+    return consolidation_meta.read_bound_counts(path, SIDECAR_KEY, ThreeDayCounts,
+                                                generation)
 
 
 def formulas_sibling(out_path):
@@ -773,11 +798,9 @@ def run(sc, rows, days, out_path, *, meta=None, events=None, commit_guard=None,
         output_path=str(out_path),
         summary_lines=[f"{sc.report_name} — {' → '.join(days)}: "
                        + counts.headline(days)],
-        completion=counts.completion,
-        producer_extra={SIDECAR_KEY: counts.to_dict()})
-    if not consolidation_meta.write_outcome(
-            out_path, result, extra=result.producer_extra,
-            commit_guard=commit_guard):
+        completion=counts.completion)
+    if not consolidation_meta.publish_bound_counts(
+            out_path, result, SIDECAR_KEY, counts, commit_guard=commit_guard):
         # The new values workbook has landed; a copy from the build before it
         # must not stay beside it.
         _remove_stale_copy(out_path, events, commit_guard)
@@ -785,7 +808,6 @@ def run(sc, rows, days, out_path, *, meta=None, events=None, commit_guard=None,
             status="error",
             message="The three-day workbook was written but its counts could not "
                     "be published beside it — rebuild the comparison.")
-    result.sidecar_published = True
     if also_formulas and _write_formulas_copy(sc, rows, compared, days, out_path,
                                               meta, events, commit_guard):
         result.summary_lines.append(

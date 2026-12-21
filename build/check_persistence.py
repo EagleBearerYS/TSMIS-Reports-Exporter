@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
 
 import settings                            # noqa: E402
+import edge_device                         # noqa: E402
 import auth_nav                            # noqa: E402  (P8b: the auth-file lifecycle moved common -> auth_nav)
 
 _fail = []
@@ -80,7 +81,7 @@ def test_settings_dedup_and_atomicity():
         with _patch(settings, "_atomic_write", _rec):
             settings.update({"fast_workers": 7})
             settings.set_site_url("ssor", "prod", _VALID_URL)
-            out1 = tempfile.mkdtemp(prefix="tsmis_out1_")
+            out1 = tempfile.mkdtemp(prefix="tsmis_out1_", dir=tmp)
             settings.set_batch_dest(out1)
             settings.set_matrix_baseline("ars-test")
         check("update + set_site_url + set_batch_dest + set_matrix_baseline all call _atomic_write",
@@ -90,7 +91,7 @@ def test_settings_dedup_and_atomicity():
         settings._cache = settings._cache_mtime = None
         settings.update({"debug_logging": True})
         settings.set_site_url("ssor", "prod", _VALID_URL)
-        out2 = tempfile.mkdtemp(prefix="tsmis_out2_")
+        out2 = tempfile.mkdtemp(prefix="tsmis_out2_", dir=tmp)
         settings.set_batch_dest(out2)
         settings.set_matrix_baseline("ssor-prod")
         data = json.loads(settings.CONFIG_FILE.read_text(encoding="utf-8"))
@@ -127,7 +128,7 @@ def test_settings_dedup_and_atomicity():
         raised = False
         with _patch(settings.os, "replace", _boom):
             try:
-                settings.set_batch_dest(tempfile.mkdtemp(prefix="tsmis_noland_"))
+                settings.set_batch_dest(tempfile.mkdtemp(prefix="tsmis_noland_", dir=tmp))
             except OSError:
                 raised = True
         tmps = [p.name for p in settings.CONFIG_FILE.parent.iterdir() if p.suffix == ".tmp"]
@@ -138,69 +139,101 @@ def test_settings_dedup_and_atomicity():
 
 
 def test_auth_atomic_and_acl():
-    print("auth: atomic write (no-truncate) + owner ACL (icacls, best-effort, not DPAPI):")
-    tmp = Path(tempfile.mkdtemp(prefix="tsmis_p6auth_"))
-    state = {"cookies": [{"name": "session", "value": "x"}], "origins": [{"origin": "https://a"}]}
-    with _patch(auth_nav, "AUTH", tmp / "tsmis_auth.json"):
-        # normal save: content round-trips (portable plaintext JSON) + ACL attempted
-        recorded = []
+    print("auth: atomic write + best-effort owner ACL on new files and profiles:")
+    cookie = {"name": "fixture", "value": "x", "domain": "example.test", "path": "/",
+              "expires": -1, "secure": True, "httpOnly": True, "sameSite": "Lax"}
+    state = {"cookies": [cookie], "origins": []}
+    sid = "S-1-12-1-123-456-789-101"  # Azure AD format, no name lookup
+    exe = r"C:\Windows\System32\icacls.exe"
+    recorded = []
 
-        def _rec_run(cmd, *a, **k):
-            recorded.append(list(cmd))
-            return _Completed()
-        with _patch(auth_nav.subprocess, "run", _rec_run):
-            auth_nav.save_auth_state(state)
-        check("auth content written + round-trips as the same JSON (portable)",
-              json.loads(auth_nav.AUTH.read_text(encoding="utf-8")) == state)
-        if os.name == "nt":
-            cmd = recorded[0] if recorded else []
-            tmp_arg = cmd[1] if len(cmd) > 1 else ""
-            # the ACL is applied to the TEMP (a .tmp sibling) BEFORE the rename, never
-            # to the live AUTH path — so the cookies are never briefly broad at AUTH
-            ok = bool(recorded) and cmd[0] == "icacls" \
-                and "/inheritance:r" in cmd and "/grant:r" in cmd \
-                and str(auth_nav.AUTH.parent) in tmp_arg and tmp_arg.endswith(".tmp")
-            check("ACL: icacls (/inheritance:r + /grant:r) hits the TEMP before the rename", ok)
-        else:
-            check("ACL: no-op off Windows (icacls not invoked)", recorded == [])
-        # ACL is best-effort: an icacls EXCEPTION must NOT break the save
-        with _patch(auth_nav.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no icacls"))):
-            auth_nav.save_auth_state(state)
-        check("auth save survives an icacls exception (best-effort ACL)", auth_nav.AUTH.is_file())
-        # P6-R01: a NON-ZERO icacls return (a real ACL failure, not an exception) is LOGGED
-        # as a best-effort failure (rc + reason) and the save still succeeds
-        logged = []
-        with _patch(auth_nav.subprocess, "run",
-                    lambda *a, **k: _Completed(5, "icacls: Access is denied.\n")), \
-             _patch(auth_nav.log, "info", lambda m, *a, **k: logged.append(m % a if a else m)):
-            auth_nav.save_auth_state(state)
-        check("a non-zero icacls return is logged (rc) as best-effort failure, save still ok (P6-R01)",
-              any("non-zero icacls result" in m and "rc=5" in m for m in logged) and auth_nav.AUTH.is_file())
-        # _restrict_to_owner no-ops with no USERNAME (no crash, no icacls)
-        rec2 = []
-        with _patch(auth_nav.subprocess, "run", lambda cmd, *a, **k: rec2.append(cmd)), \
-             _patch(auth_nav.os, "environ", {}):
-            auth_nav._restrict_to_owner(auth_nav.AUTH)
-        check("ACL: no USERNAME -> skipped (no icacls call)", rec2 == [])
-        # ...and a structurally invalid USERNAME (would mis-parse the icacls account arg)
-        rec3 = []
-        with _patch(auth_nav.subprocess, "run", lambda cmd, *a, **k: rec3.append(cmd)), \
-             _patch(auth_nav.os, "environ", {"USERNAME": "ev:il"}):
-            auth_nav._restrict_to_owner(auth_nav.AUTH)
-        check("ACL: an invalid USERNAME (contains ':') -> skipped (no malformed grant)", rec3 == [])
-        # atomic: a failed os.replace raises, prior session kept, no temp left
-        auth_nav.AUTH.write_text(json.dumps({"prior": True}), encoding="utf-8")
-        before = auth_nav.AUTH.read_bytes()
-        raised = False
-        with _patch(auth_nav.os, "replace", _boom), _patch(auth_nav.subprocess, "run", _rec_run):
+    def _rec_run(cmd, **kwargs):
+        target = Path(cmd[1])
+        recorded.append((cmd, kwargs, target.stat().st_size))
+        return _Completed()
+
+    with (tempfile.TemporaryDirectory(prefix="tsmis_p6auth_") as tmp,
+          _patch(auth_nav, "AUTH", Path(tmp) / "tsmis_auth.json"),
+          _patch(edge_device, "EDGE_LOGIN_PROFILE_DIR", Path(tmp) / "edge"),
+          _patch(auth_nav, "_icacls_for_current_user", lambda: (exe, sid)),
+          _patch(auth_nav.subprocess, "run", _rec_run)):
+        # A large value flushes to disk even before the file closes, so the
+        # size check catches accidentally writing before applying permissions.
+        initial = {"cookies": [dict(cookie, value="x" * 20000)], "origins": []}
+        with _patch(auth_nav.os, "environ", {"USERNAME": "UnrelatedAccount"}):
+            auth_nav.save_auth_state(initial)
+        check("saved session round-trips as portable JSON",
+              json.loads(auth_nav.AUTH.read_text(encoding="utf-8")) == initial)
+        for unusable in ({"cookies": [], "origins": []},
+                         {"cookies": [dict(cookie, expires=1)], "origins": []}):
             try:
+                auth_nav.save_auth_state(unusable)
+            except auth_nav.AuthError:
+                preserved = json.loads(auth_nav.AUTH.read_text(encoding="utf-8")) == initial
+            else:
+                preserved = False
+            check("a non-reusable capture keeps the last usable session", preserved)
+        with _patch(auth_nav.os, "environ", {}):
+            edge_device._ensure_profile_dir()
+            edge_device._ensure_profile_dir()
+        if os.name == "nt":
+            check("ACL: exactly one grant per new file or directory", len(recorded) == 2)
+            cmd, kwargs, size = recorded[0]
+            pending = Path(cmd[1])
+            check("ACL: numeric user SID on the EMPTY temporary file, ignoring USERNAME",
+                  pending.parent == auth_nav.AUTH.parent and pending.suffix == ".tmp"
+                  and not pending.exists() and size == 0
+                  and cmd == [exe, str(pending), "/inheritance:r", "/grant:r", f"*{sid}:F"])
+            check("ACL: no console, no shell and bounded wait",
+                  kwargs["creationflags"] == auth_nav.subprocess.CREATE_NO_WINDOW
+                  and kwargs["stdin"] == auth_nav.subprocess.DEVNULL
+                  and not kwargs.get("shell") and 0 < kwargs["timeout"] <= 10)
+            check("ACL: new Edge profile inherits from numeric SID without USERNAME",
+                  recorded[1][0] == [exe, str(edge_device.EDGE_LOGIN_PROFILE_DIR),
+                                     "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"])
+            with _patch(auth_nav, "_icacls_for_current_user", _boom):
                 auth_nav.save_auth_state(state)
-            except OSError:
-                raised = True
-        tmps = [p.name for p in auth_nav.AUTH.parent.iterdir() if p.name.endswith(".tmp")]
-        check("a failed os.replace raises, prior session intact, no temp left",
-              raised and auth_nav.AUTH.read_bytes() == before and tmps == [])
-    shutil.rmtree(tmp, ignore_errors=True)
+            check("denied token lookup never falls back to granting a name",
+                  len(recorded) == 2 and json.loads(auth_nav.AUTH.read_text()) == state)
+
+            def timed_out(cmd, **kwargs):
+                raise auth_nav.subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+            logged = []
+            with _patch(auth_nav.log, "info", lambda m, *a: logged.append(m % a)):
+                with _patch(auth_nav.subprocess, "run", _boom):
+                    auth_nav.save_auth_state(state)
+                with _patch(auth_nav.subprocess, "run", timed_out):
+                    auth_nav.save_auth_state(state)
+                with _patch(auth_nav.subprocess, "run",
+                            lambda *a, **k: _Completed(5, f"{sid}: Access is denied.\n")):
+                    auth_nav.save_auth_state(state)
+            check("policy refusal or failed icacls is logged and does not prevent saving",
+                  any("ACL tighten skipped" in m for m in logged)
+                  and any("TimeoutExpired" in m for m in logged)
+                  and all(sid not in m for m in logged)
+                  and any("non-zero icacls result" in m and "rc=5" in m for m in logged)
+                  and json.loads(auth_nav.AUTH.read_text()) == state)
+        else:
+            check("ACL: no-op off Windows", recorded == [])
+
+        def interrupted_write(_state, handle):
+            handle.write('{"cookies":')
+            raise KeyboardInterrupt
+
+        before = auth_nav.AUTH.read_bytes()
+        for name, module, method, fail, exc in [
+                ("interrupted write", auth_nav.json, "dump", interrupted_write, KeyboardInterrupt),
+                ("locked destination", auth_nav.os, "replace", _boom, OSError)]:
+            with _patch(module, method, fail):
+                try:
+                    auth_nav.save_auth_state(initial)
+                except exc:
+                    pass
+                else:
+                    raise AssertionError(f"{name} was ignored")
+            check(f"{name} preserves the prior session and removes the temporary file",
+                  auth_nav.AUTH.read_bytes() == before and not list(Path(tmp).glob("*.tmp")))
 
 
 def test_support_bundle_allowlist():

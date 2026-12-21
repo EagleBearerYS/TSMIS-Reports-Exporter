@@ -1,24 +1,42 @@
 # Work-PC validation handoff & operational sign-off plan
 
-> ## ⚠ READ THIS FIRST — the target is **v0.41.0**, not v0.18.5
->
-> **Everything below the next divider is the v0.18.x-era narrative, kept because
-> its METHOD is still exactly right: the evidence kit, the manual fallback, the
-> per-item acceptance checklist, and the sign-off process. Its VERSIONS and
-> release-gate framing are historical and must not be used as a target.**
->
-> The live acceptance run is still owed and is **roadmap item B1 — the top
-> priority, and the only thing on the list that no one but the owner can do.**
-> Seventeen releases have landed since v0.32.0 and every one of them is
-> offline-verified only. The current, maintained checklist — what to run and what
-> each recent release added to it — lives in
-> [roadmap.md](roadmap.md) B1 and [`project-guide.md`](project-guide.md), not here.
->
-> Nothing about the work-PC *reality* has changed: no PowerShell, cmd, admin, temp
-> scripts, or scheduled tasks; only an unsigned exe from a user-writable folder.
-> The dev PC cannot reach the TSMIS intranet, so live export / consolidate /
-> compare and all IT/DLP behavior verify **only** here. See
-> [it-and-security.md](it-and-security.md).
+## Current field check · v0.58.3
+
+The development PC cannot reach the TSMIS intranet. Automated tests use
+temporary data, simulated sites and a local WebView. Live SSO, managed Edge,
+site permissions, ArcGIS Pro and local IT controls still need a work-PC run.
+Use the normal desktop controls and follow [IT guidance](it-and-security.md).
+The [roadmap](roadmap.md) B1 checklist also covers the earlier report changes.
+
+1. Use a fresh approved zip in a short private writable directory. Keep an
+   existing working installation intact. Confirm a second launch points the
+   user back to the open instance. A new installation starts on SSOR / Prod.
+2. Select ARS / Prod and the intended site address. Close, reopen, and check
+   the header, export summary and destination before downloading anything.
+   After a batch or matrix run the original pair must still be selected.
+3. Check the two methods separately in the sign-in details. Note the saved
+   state before and after MFA. Check Edge even with a saved file. On a device
+   without reusable cookies, verify that **Sign in** explains the result and
+   that the previous file survives a cancelled attempt.
+4. During an automatic check, start a local comparison. Repeat with a one-route
+   export. Each should accept one click. A busy Edge profile should hand off
+   without a second sign-in prompt. Verify Cancel while the handoff is visible.
+5. If a session naturally expires, observe the status, then export. If Edge
+   works, verify the same selection continues in one browser. Otherwise renew
+   the session. Keep the file private. Never send cookies or profile data.
+6. Try Excel and PDF together, check the output path and compare them. Verify
+   a manual **Check all environments** finishes or clears pending rows on Cancel.
+   Distinguish offline, denied and unavailable-report messages.
+7. Use an isolated Export Everything destination for a small batch. If a
+   report is unavailable, other reports should finish. Reopen and resume.
+   Previously verified reports should be kept. Record any unexpected retries.
+8. Rebuild a Three Days set and a Three-way cell. Compare saved counts to the
+   workbooks. Inspect a PDF evidence image against the original report.
+   See [coverage](comparison-coverage.md) for the supported combinations.
+
+Record the version, method, source, environment, site, report, expected result
+and observed result. Share diagnostic files only after review and through an
+approved channel. The collection steps below are historical references.
 
 ---
 

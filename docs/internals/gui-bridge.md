@@ -90,6 +90,7 @@ This is the master map. Every worker-posted `kind` is dispatched by `_handle` (`
 | `log` (str) | `_emit_log(payload)` :393 | `log` | `appendLog` :122 |
 | `progress` (dict) | emit as-is :395 | `progress` | `renderProgress` (only if runMode export/batch) :1248 |
 | `worker_status` (w,text) | emit :397 | `wstatus` | `updateWorkerStatus` :475 |
+| `signin_status` (site,method,status,workers) | `_on_signin_status` | `state` and `worker_count` on exports and batches | `buildWorkerStrip` follows the actual browser count, including an Edge fallback |
 | `preview_shot` (w,b64,note,url) | emit :400 | `preview` | `showPreviewEvent` :389 |
 | `env_shot` (dict) | `_on_env_shot` :404 / :1434 | `preview` (w=0, +`env_info`) | `showPreviewEvent` :389 |
 | `env_access` (dict) | `_on_env_access` :406 / :1495 | `state` (snapshot) + `log` | `renderState`→`renderEnvAccess` :1024 |
@@ -100,6 +101,7 @@ This is the master map. Every worker-posted `kind` is dispatched by `_handle` (`
 | `export_partial` (list) | inline :416-425 | (none — just stores state) | — |
 | `consolidate_done` (Result) | `_finish_consolidate` :426 / :643 | `log`/`modal` + `run_ended` | `appendLog`/`showMessage`, `endRunUi` |
 | `login_open` | inline :428-434 | `state` + `log` | `renderState`, `appendLog` |
+| `signin_status` (site, method, status, workers) | `_on_signin_status` | `state` for the selected target and `worker_count` during export, batch or matrix re-export | `renderSignIn` and `buildWorkerStrip` |
 | `login_saved` | inline :435-439 | `log` + `run_ended` (`_end_task`) + autoscan | `appendLog`, `endRunUi` |
 | `login_device_ok` | inline :440-450 | `log` + `run_ended` + autoscan | `appendLog`, `endRunUi` |
 | `login_failed` | inline :451-460 | `log` + `modal` + `run_ended` | `appendLog`, `showMessage`, `endRunUi` |
@@ -141,17 +143,18 @@ These are emitted by `GuiApi` methods directly (not via the pump), via `_emit`:
   "auth_dot":   "ok"|"bad"|"busy"|"unknown",
   "auth_text":  str,
   "login_phase": None|"starting"|"open"|"saving"|"cancelling",
-  "login_label": "Re-login"|"Log in",
+  "login_label": "Sign in again"|"Sign in",
   "checks":     {key: {"status","text"}, ...},  # browser_<ch>, output, tools
   "checks_running": bool,
   "days":       list_output_days(),   # run-folder names, newest first
   "can_save_report": bool(self._last_results),
   "last_summary": JSON-safe completion summary or None,   # _build_export_summary
-  "batch":      {label,done,total,src,env,steps} or None, # live Export-Everything
-  "batch_resume": {reports,pending,total} or None,        # resumable manifest
+  "batch":      {label,position,done,total,src,env,steps} or None,
+  "batch_resume": {reports,pending,total,steps,dest,revision} or None,
   "update":     {phase, version?, progress?, can_apply?, staged?, revert?, ...},
   "env_access": {"<src>-<env>": {key,source,environment,label,status,detail,url,...}},
-  "logins":     {"file": {valid, age_h}, "device": {ok, primed}},  # _login_states
+  "logins":     {"file": {valid,status,age_h,...}, "device": {ok,primed,...},
+                 "checking": None|"file"|"device", "scan_all": bool},
 }
 ```
 
@@ -163,23 +166,25 @@ These are emitted by `GuiApi` methods directly (not via the pump), via `_emit`:
 
 ## 5. The single-task gate
 
-Only ONE task runs at a time. The gate is `self._task` (a string name or `None`), guarded by `_lock`.
+`changeSite` serializes the header saves. `withSavedSite` protects actions
+while a save is pending. Both source and environment persist in one settings
+entry. Worker-local target changes do not affect it. The two sign-in methods
+publish [independent results](../auth-and-signin.md#9-reading-the-sign-in-status).
+A quiet `listed` verdict means sign-in and report-list access succeeded.
+Only the manual scan tests that the underlying form can fetch data.
+
+The coordinator admits one foreground task at a time. Automatic sign-in checks
+run outside the gate and never set `self._task`. See
+[Sign-in](../auth-and-signin.md) for the background check and Edge handoff.
 
 ### Claiming atomically
 
-`_try_claim_task(name)` (`gui_api.py:496-506`) is the **atomic check-and-set**:
-
-```python
-with self._lock:
-    if self._task:
-        return False
-    self._task = name
-    return True
-```
-
-This replaced an earlier check-then-set that **raced**: two quick clicks (or a save dialog opening between the two operations) could both pass the gate and start two workers. The rule: **validate pure inputs first, then claim atomically, then start the worker.** See `start_export` (`gui_api.py:1038-1099`): it resolves specs/routes/workers *before* `_try_claim_task("export")`, so a bad index returns an error without ever touching `_task`.
-
-`start_login` / `verify_environment` / `check_environments` / `_start_chromium` set `self._task` directly inside a `with self._lock:` block (they have no blocking dialog between the check and the set, so the separate helper isn't needed).
+Validate inputs before claiming the slot. `_claim_task_error` uses
+`_try_claim_task` and `TaskCoordinator.try_claim` to check and claim atomically.
+Local work, including comparisons and consolidations, can run alongside the
+background check. A browser request interrupts the check. If the device
+profile is in use, `_start_browser_worker` handles the handoff off the pump
+thread, with cancellation and a check that the same task still owns the slot.
 
 ### Releasing without running
 
@@ -187,17 +192,11 @@ This replaced an earlier check-then-set that **raced**: two quick clicks (or a s
 
 ### Ending a task
 
-`_end_task` (`gui_api.py:482-492`) is the single teardown:
-
-```python
-with self._lock:
-    self._task = None; self._fast_run = False; self._login_phase = None
-    self._export_worker = None; self._batch = None
-    self.pause_event.clear()      # never leak a paused state across runs
-self._refresh_auth()
-self._emit({"t": "run_ended"})    # → app.js endRunUi()
-self._push_state()
-```
+`_end_task` refreshes the resume banner for every batch exit, including a
+browser failure or cancellation before launch. It clears the active worker,
+progress and pause state under the lock, releases the coordinator, refreshes
+local sign-in status, emits `run_ended` and a new snapshot, then checks for
+queued matrix work. This order allows a queued job to start immediately.
 
 Every terminal `_handle` branch (`_finish_export`, `_finish_consolidate`, `cancelled`, `_on_error`, login outcomes, `_on_reset_done`, `_on_chromium_done`, `_on_env_scan_done`, `_on_batch_done`, `_on_env_shot`) ends by calling `_end_task` so the gate always re-opens. `run_ended` triggers `endRunUi` (`app.js:1403`) which stops the elapsed timer, clears the worker strip, and resets the progress card.
 
@@ -259,23 +258,59 @@ All workers are `threading.Thread(daemon=True)` subclasses in `gui_worker.py`. T
 The workhorse: runs **one or more** `ReportSpec`s sequentially. `specs` is normalized to a list (`gui_worker.py:168`), so callers can pass one or many.
 
 - `run()` (`:435`): builds the Events sink, calls `_run_specs(events, results)`, then posts `("export_done", results)`. On `AuthError` → `("error", ("auth", …))`; on `PreflightError`/`BrowserNotFoundError` → `("error", ("general", …))`; on any other exception → `log.exception` + `("error", ("general", "Type: msg"))`. If any reports finished before the error, it first posts `("export_partial", results)` so "Save run report" still covers them.
-- `_run_specs` (`:292-344`): for each spec — reset per-report progress, optionally clear `out_dir` (B3 refresh), pick `run_export` vs `run_export_parallel` (fast mode, `workers>1`), append `(spec, result)`, then B2 auto-consolidate inline (`:342`). This method **does NOT post `export_done`/`error`** — the caller owns the run lifecycle (so `BatchWorker` can reuse it per-environment).
+- `_run_specs` groups editions of the same site report and selects the serial or parallel engine. An always-current export writes each edition into a fresh sibling stage. `_finish_edition` swaps complete results into place and runs optional auto-consolidation inline after a successful promotion. The caller owns terminal delivery.
 - `_on_route` (`:257-270`): the tally. Under `_tally_lock` (fast mode fires this from many threads), it keeps `route → latest status` so the end-of-run retry pass (which re-reports a route, e.g. failed→saved) **updates in place rather than double-counting**, derives counts, and posts `("progress", {done,total,route,report,report_i,report_n,...counts})`.
 - **Live screenshots:** `request_screenshot(worker_no)` (`:195`, called from the bridge thread by `GuiApi.request_preview`) adds to `_shot_requests` under `_shot_lock`; the engine thread polls `_shot_wanted` (`:202`, one request = one shot) and answers via `_on_screenshot` (`:210`) → `("preview_shot", (w, b64, note, url))`. Playwright thread-affinity is why the GUI thread can't snap directly — it sets a flag the owning thread drains at its next safe poll point.
 - **B3 env tagging:** when `out_base` is set, `_run_specs` wraps `spec.filename` with `dataclasses.replace(spec, filename=lambda r: env_tagged_filename(spec.filename(r), tag))` (`:329-334`) — front-stamps the `<src-env>` onto every output file in one place (covers sequential + parallel + both retry passes), keeping `subdir`/`label`/consolidator-mapping on the original spec.
 
-### BatchWorker (`gui_worker.py:461-586`)
+### BatchWorker (`gui_worker_export.py`)
 
-B3 "Export Everything": runs selected report types × selected environments sequentially, **reusing `ExportWorker._run_specs` once per environment** (so resume/idempotency, fast mode, pause, auto-consolidate all come free).
+`GuiExportMixin.start_batch_export` stores the selected keys, destination,
+environments and run options in `batch_job.json`. A fresh run, including a
+single-report library refresh, needs confirmation to replace an unfinished
+batch. `batch_manifest.revision` ties the UI decision to the saved selection
+and progress. An initial save failure releases the task slot.
 
-- Per-env targeting uses the **process-global `common.set_site`** (`:450`), NOT `set_thread_site` — because the batch is a single sequential orchestrator under the single-task gate, so mutating the global is safe; the user's original selection is captured (`original = get_site()`, `:441`) and restored in `finally` (`:495`).
-- For each pending step (`status != "done"`): `_wait_while_paused` (B1 hold between envs), break on cancel, `set_site(src,env)`, post `("batch_progress", {src,env,label,done,total,steps})`, build an `ExportWorker` with `out_base = <dest>/<src-env>`, and call `ew._run_specs(ew._build_events(), [])`.
-- `AuthError`/`BrowserNotFoundError` → post `("error", …)` and **return keeping the manifest** (every env would hit the same wall — fix the cause and resume). Other exceptions → log, leave the env pending, `continue` (don't mark done). Done envs persist via `batch_manifest.mark_done` (`:488`).
-- `_step_views` (`:407-428`) builds the ordered per-env stepper view (each step `done`/`running`/`pending`) **from the manifest** so it's correct across a resume. Posts `("batch_done", {done,total,cancelled,complete})` at the end.
+1. `BatchWorker._run_batch` validates the full selection before checking saved
+   promotions. Unknown, disabled or repeated application keys abort the batch.
+   See [Export Everything recovery](../engine-and-reliability.md#export-everything-recovery)
+   for the per-report checks.
+2. For each pending environment, the worker waits through pauses, checks for
+   cancellation, sets the process target and posts `batch_progress`. The
+   one-based `position` identifies the active environment. `done` counts only
+   finished environments. They can differ if an earlier report was unavailable.
+3. An `ExportWorker` runs the pending editions under `<dest>/<src-env>`.
+   Only a batch installs `_batch_checkpoint`. A disabled site option leaves
+   the affected editions pending and allows the next report to run.
+4. `run` restores the original target **before** posting the single terminal,
+   so a queued job cannot inherit a temporary batch target. The terminal is
+   `batch_done` with `done,total,cancelled,complete,completion`, or `error` on
+   a fatal failure. `_on_batch_done` clears the manifest only on completion.
+5. `_pending_batch` supplies the original report keys and a display list per
+   pending environment (`remaining` and `unavailable`). This is a cheap read.
+   The worker verifies saved files when the user resumes.
 
-### ConsolidateWorker (`gui_worker.py:587-619`)
+### ConsolidateWorker and classic Compare (`gui_compare_api.py`, `gui_worker_export.py`)
 
-Runs one consolidator (or comparison `compare`/`compare_folders` — `_launch_compare` passes the run fn here too). Builds a minimal `Events(on_log, is_cancelled)`, calls `consolidate_fn(events=, confirm_overwrite=self.confirm, day=self.day)`, posts `("consolidate_done", ConsolidateResult)`. The `confirm` callback is **pre-decided** by the UI (overwrite resolved by `consolidate_info` + the JS confirm dialog before start), so it just returns `True`. Crash → `("error", ("general", …))`.
+`consolidate_info` filters dated run folders by report and extension.
+`legacy` indicates real flat-layout inputs when no dated run is available.
+TSN drop folders use `input_note` and `input_dir` instead. `start_consolidate`
+checks the selection before claiming the gate and supplies explicit input and
+output paths, including for the legacy layout. An approved `overwrite_path`
+must match the destination the bridge computes. A new workbook that appears
+after a preview with no approval cannot inherit overwrite permission.
+
+`start_compare` and `start_compare_env` reject missing or identical inputs,
+including aliases detected by `os.path.samefile`. The UI discards a late
+picker response when the comparison has changed and keeps manual choices for
+the same comparison. `_begin_compare` handles Save As and any separate
+confirmation for the companion values workbook. Both flows use
+`ConsolidateWorker`, which posts `consolidate_done` or `error`.
+
+The matrix footers share `mxBuildButtons`. Empty selections disable the bulk
+actions. For a nonempty grid the bridge resolves eligible work at dispatch.
+A `nothing` response can mean missing inputs, so the UI offers instructions
+for that grid. `build/check_gui_readiness.py` covers these cases.
 
 ### LoginWorker (`gui_worker.py:1232-1474`)
 
@@ -414,7 +449,7 @@ Each event in the batch is isolated in a `try/catch` (one bad payload must not t
 4. `updater.cleanup_leftovers()` (`:90`) — drops `*.old` and stale staging from a prior update.
 5. `import gui_api` (`:95`, deferred — a missing pywebview in dev shows a message box, not a stderr crash), then `gui_api.run()`.
 
-`run()` (`gui_api.py:2165-2221`): creates the `GuiApi`, resolves the UI index (`_ui_index_path`, frozen `_internal/ui/` vs dev `scripts/ui/`), sizes the window to fit the screen, `webview.create_window(..., js_api=api, text_select=True)`, `api.attach(window)`, then `webview.start(gui="edgechromium", debug=, private_mode=False, storage_path=WEBVIEW_PROFILE_DIR)`. `gui="edgechromium"` is **forced** so a missing WebView2 runtime fails loudly via `_fatal_box`. `attach` (`gui_api.py:179-190`) subscribes **only** `closed` (never `shown` — trap 2) and spawns `gui-icon` to set the icon off-STA.
+`run()` (`gui_api.py:2165-2221`): creates the `GuiApi`, resolves the UI index (`_ui_index_path`, frozen `_internal/ui/` vs dev `scripts/ui/`), sizes the window to fit the screen, `webview.create_window(..., js_api=api, text_select=True)`, `api.attach(window)`, then `webview.start(gui="edgechromium", server=PageServer, private_mode=False, storage_path=WEBVIEW_PROFILE_DIR)`. `gui="edgechromium"` is **forced** so a missing WebView2 runtime fails loudly via `_fatal_box`. `attach` (`gui_api.py:179-190`) subscribes **only** `closed` (never `shown` — trap 2) and spawns `gui-icon` to set the icon off-STA.
 
 ---
 

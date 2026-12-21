@@ -16,6 +16,13 @@ function agbJobRunning() {
   return !!(cur && cur.kind === "arcgis_build");
 }
 
+// "Available" means the app knows how to build this report. Only reports
+// with every required layer present can be refreshed on this particular PC.
+function agbReadyReports(info) {
+  if (!info || !info.staged) return [];
+  return (info.reports || []).filter((b) => b.available && !(b.missing_layers || []).length);
+}
+
 function agbProgressText(m) {
   const at = Math.min((m.done || 0) + 1, m.total || 1);
   const el = typeof m.elapsed_s === "number" && m.elapsed_s >= 1 ? ` · ${fmtDur(m.elapsed_s)} elapsed` : "";
@@ -48,14 +55,14 @@ function agbStatus(b, m) {
       ? { text: `${missing} layer${missing > 1 ? "s" : ""} missing — refresh them on Layers`, cls: "warn" }
       : { text: "not built yet", cls: "" };
   }
-  if (b.stale_reason === "outcome_untrusted") return { text: "outcome unknown — refresh it", cls: "warn" };
+  if (b.stale_reason === "outcome_untrusted") return { text: "refresh to verify the build", cls: "warn" };
   if (b.stale_reason === "drop_changed")
     return { text: `built from older layers${b.drop_exported ? " (" + b.drop_exported + ")" : ""} — refresh it`,
              cls: "warn" };
   if (b.stale_reason === "build_changed")
     return { text: "built by an older version of the app — refresh it", cls: "warn" };
-  return { text: "current" + (b.completion === "partial" ? " · partial (its notes sheet says why)" : ""),
-           cls: "ok" };
+  if (b.completion === "partial") return { text: "partial — see the Notes sheet", cls: "warn" };
+  return { text: "current", cls: "ok" };
 }
 
 function agbWhen(epochS) {            // epoch seconds -> "2026-10-05 14:05"
@@ -78,22 +85,30 @@ async function renderArcgisBuilds() {
   if (!table) return;
   const seq = ++_agbRenderSeq;
   let info;
-  try { info = await api.arcgis_reports_info(); } catch (e) {
-    $("agBuildsHint").textContent = "Status unavailable: " + e;
+  try { info = await api.arcgis_reports_info(); } catch (e) { info = {error: String(e)}; }
+  if (seq !== _agbRenderSeq) return;    // a newer render started
+  if (!info || info.error) {
+    AGB = null;
+    table.textContent = "";
+    $("agBuildsMeta").textContent = "Status unavailable";
+    $("agBuildsHint").textContent = (info && info.error) || "Reopen ArcGIS reports to try again.";
+    updateArcgisBuildsProgress();
     return;
   }
-  if (seq !== _agbRenderSeq || !info) return;    // a newer render started
-  if (info.error) { $("agBuildsHint").textContent = info.error; return; }
   AGB = info;
   const reports = info.reports || [];
-  const stale = reports.filter((b) => b.built && b.stale).length;
-  $("agBuildsMeta").textContent = `${info.built || 0} built · ${info.buildable || 0} of ${reports.length} can be built`;
+  const ready = agbReadyReports(info);
+  const stale = reports.filter((b) => b.built && b.stale_reason === "drop_changed").length;
+  $("agBuildsMeta").textContent = `${info.built || 0} built · ${ready.length} ready to build`;
   const drop = info.drop || {};
   let hint = drop.exported
     ? `Builds from the layers exported ${aglWhen(drop.exported_at) || drop.exported}`
       + (drop.mixed && drop.newest_at ? ` to ${aglWhen(drop.newest_at)}` : "") + ", as of that date unless you set one."
     : "Builds from the layer library, as of the layers' export date unless you set one.";
   if (!info.staged) hint = "No layers yet — refresh them on the Layers tab first.";
+  else if (ready.length < info.buildable) {
+    hint += " Refresh all reports includes only reports with the required layers. Download missing layers on the Layers tab.";
+  }
   hint += " Reports vs ArcGIS compares every export of a report — Excel and PDF — against its build here.";
   if (stale) hint += ` ${stale} report${stale > 1 ? "s were" : " was"} built from older layers — refresh ${stale > 1 ? "them" : "it"}.`;
   $("agBuildsHint").textContent = hint;
@@ -138,8 +153,11 @@ function renderArcgisBuildsTable(info) {
       rb.className = "btn btn-subtle btn-small agb-refresh";
       rb.innerHTML = '<svg class="ic"><use href="#i-refresh"/></svg>';
       rb.appendChild(document.createTextNode(b.built ? "Refresh" : "Build"));
-      rb.title = (b.built ? "Rebuild " : "Build ") + b.label + " from the current layers";
-      rb.dataset.blocked = (b.missing_layers || []).length ? "1" : "";   // layers missing
+      const missing = b.missing_layers || [];
+      rb.dataset.blocked = !info.staged || missing.length ? "1" : "";
+      rb.title = rb.dataset.blocked
+        ? "Refresh the required layers on Layers first" + (missing.length ? ": " + missing.join(", ") : ".")
+        : (b.built ? "Rebuild " : "Build ") + b.label + " from the current layers";
       rb.disabled = locked || rb.dataset.blocked === "1";
       rb.onclick = () => agbRefresh([b.key]);
       acts.appendChild(rb);
@@ -187,7 +205,13 @@ function updateArcgisBuildsProgress() {
   const cancel = $("btnAgBuildsCancel");
   if (cancel) { cancel.classList.toggle("hidden", !running); cancel.disabled = !running; }
   const all = $("btnAgBuildsAll");
-  if (all) all.disabled = locked || !(AGB && AGB.buildable);
+  if (all) {
+    const ready = agbReadyReports(AGB);
+    all.disabled = locked || !ready.length;
+    all.title = locked ? "Wait for the running task or cancel it."
+      : !ready.length ? "Refresh the required layers on Layers first."
+      : "Refresh all reports with their required layers present.";
+  }
   document.querySelectorAll("#agBuildsTable .agb-refresh").forEach((b) => {
     b.disabled = locked || b.dataset.blocked === "1";
   });
@@ -209,17 +233,19 @@ async function agbRefresh(keys) {
 function bindArcgisBuilds() {
   $("subAgBuilds").onclick = () => setArcgisSub("builds");
   $("btnAgBuildsAll").onclick = async () => {
-    const able = ((AGB && AGB.reports) || []).filter((b) => b.available);
+    const able = agbReadyReports(AGB);
     if (!able.length) return;
+    const skipped = AGB.buildable - able.length;
+    const slow = able.some((b) => b.key === "highway_detail");
     const ok = await showConfirm({
-      title: `Refresh all ${able.length} ArcGIS reports?`,
-      message: "Each report is rebuilt from the current layers, one after another ("
-        + able.map((b) => b.label).join(", ") + ") — Highway Detail alone takes about "
-        + "half an hour. Comparisons made against the old builds read stale afterwards; "
-        + "rebuild them on Reports vs ArcGIS.",
+      title: `Refresh ${able.length} ArcGIS report${able.length === 1 ? "" : "s"}?`,
+      message: "The app will rebuild " + able.map((b) => b.label).join(", ") + " from the current layers."
+        + (skipped ? `\n\n${skipped} report${skipped === 1 ? " is" : "s are"} missing required layers and will be skipped.` : "")
+        + (slow ? "\n\nHighway Detail takes about half an hour." : "")
+        + "\n\nRebuild any affected comparisons on Reports vs ArcGIS afterwards.",
       confirmLabel: "Refresh",
     });
-    if (ok) await agbRefresh([]);
+    if (ok) await agbRefresh(able.map((b) => b.key));
   };
   $("btnAgBuildsCancel").onclick = () => api.cancel_run();
   $("btnAgBuildsOpen").onclick = () => api.open_arcgis_reports_folder();

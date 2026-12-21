@@ -54,9 +54,9 @@ development and as a fallback.
 - **Eleven reports, twenty-two editions, any combination.** Every report the site
   can export, each as an Excel file and as a print-layout PDF — export one, several,
   or all at once. Tick both editions of a report and it's generated once, saved both ways.
-- **One login for everything.** A single SSO + MFA sign-in covers every report. On
-  a Caltrans PC, an export with no saved login first tries to sign in by itself
-  through Microsoft Edge.
+- **Check sign-in while you work.** See the saved session and this PC's Edge
+  sign-in separately. Start an export or a comparison during an automatic check.
+  The app remembers your data source and environment between launches.
 - **Pick your routes.** Run all routes by default, or narrow to a subset
   (`5, 99, 101` — any casing/zero-padding, suffixes like `101U` accepted).
 - **Resumable.** Re-running the same day skips routes already on disk, so an
@@ -79,11 +79,10 @@ development and as a fallback.
   each column an export day, and each cell one comparison: build it, see how many
   cells differ (green = identical), open the workbook. *Export today* on the
   vs TSN Matrix exports every report on the grid for today, then compares.
-- **Everything tab.** *Refresh & export* pulls every ticked report for every
-  ticked environment into one folder that is overwritten each time, so it always
-  holds the latest copy — pause it and pick it up later, even after closing the
-  app. Its *Comparison matrix* is a grid of reports by environments built from
-  that folder.
+- **Everything tab.** *Refresh & export* collects the selected reports for each
+  selected environment. A completed report replaces its previous copy. If a
+  download fails, you keep the previous copy and can resume after closing the
+  app. The *Comparison matrix* shows reports by environment in that folder.
 - **ArcGIS tab** *(needs ArcGIS Pro)*. Pulls the TSMIS map layers with the ArcGIS
   Pro installed on the PC, builds reports from them (Highway Detail, Intersection
   Detail and the Clean Road files so far), and compares your exports against those
@@ -97,7 +96,8 @@ development and as a fallback.
 - **One-click validation.** Settings ▸ *Validate & package results* runs every
   report already on this PC through the real comparison pipeline and saves the
   outcomes, TSN freshness, and logs into one credential-safe file for support.
-- **Optional fast mode.** Run several browsers in parallel for a 2.5–3×+ speedup.
+- **Optional fast mode.** A saved sign-in lets you run several browsers in
+  parallel. Edge automatic sign-in uses one browser.
 - **Browser, your way.** The standard download uses the machine's installed
   Chrome/Edge, keeping it small (~170 MB unzipped); the with-browser download adds a
   Built-in Chromium that works even where org-managed browsers interfere. The
@@ -172,36 +172,42 @@ changed in TSMIS since then, not errors.
      isn't installed).
    - `…-batch-source.zip` — the console/`.bat` flow for developers (see
      [Developer setup](#developer-setup)).
-2. **Unblock it** before extracting: right-click the zip → **Properties** →
-   tick **Unblock** → **OK**. (It's an unsigned app, so Windows marks downloads
-   as untrusted — see [Known limitations](#known-limitations).)
+2. **Verify the download** against the matching `.sha256` file on the release.
+   Follow your organization's software policy if Windows warns about the publisher.
 3. **Extract** the folder somewhere you can write, and keep its path **short** —
    `C:\TSMIS` is ideal. Windows and Excel limit how long a file's full path can
    be, and a deep folder (a OneDrive Desktop, for example) can make exports and
    comparisons fail to save or open.
-4. **Run** `TSMIS Exporter.exe`. On first launch, choose
-   **More info → Run anyway** if SmartScreen appears. Keep the folder together —
-   the `.exe` needs the `_internal` folder next to it.
+4. **Run** `TSMIS Exporter.exe`. Keep the folder together. The executable needs
+   the `_internal` folder next to it.
 
-Exports, logs, and your saved session are written **next to the `.exe`** (or under
-`%LOCALAPPDATA%\TSMIS Exporter` if that folder is read-only), so the tool is fully
-portable and leaves nothing behind on the system. The `Start Here.txt` in the zip
-is the full quick start; `IT-README.txt` answers IT and security questions.
+Give each person a **fresh release zip**. A used folder can contain session
+cookies, the app's Edge profile, reports and logs. Keep it private and out of
+shared or synced folders. If the folder is read-only the app uses
+`%LOCALAPPDATA%\TSMIS Exporter` for data. One window can use a data folder at a
+time. See `Start Here.txt` for the quick start and `IT-README.txt` for IT details.
 
 ## Usage
 
-1. **Log in** — click **Log in**. A browser window opens: sign in with your
-   Caltrans account and complete MFA until the TSMIS report page loads, then
-   click **I've finished logging in** (or just close the browser window). The
-   session is saved and reused until it expires; your password goes into the
-   browser, never into the app. On a Caltrans PC you can also just start an
-   export: with no saved login, the app first tries to sign in by itself with
-   Microsoft Edge and your Windows account, and asks you to log in only if that
-   doesn't work.
-2. **Export** — tick the report types, optionally enter a subset of routes
-   (blank = all), and click **Start export**. The **Data source** (SSOR / ARS)
-   and **Environment** (Prod / Test / Dev) pickers under the title choose what
-   you export — defaults SSOR + Prod. Files land in a run folder named for the
+1. **Choose your environment.** A new installation starts on SSOR / Prod.
+   Choose ARS / Prod or another pair under the title. The app remembers that
+   pair on this PC. The main or development site address is a separate setting.
+2. **Check sign-in or start exporting.** Open the status at the top to see both
+   methods. **Saved** means the app has a session to try. **Verified** means
+   that method reached the selected environment signed in. **Expired** or
+   **Sign in again** means the saved session needs attention. **Offline** points
+   to connectivity or VPN, while **Access denied** points to account permissions.
+   You can start work while the automatic check runs. Local comparisons and
+   consolidation work offline.
+
+   Use **Check saved sign-in** or **Check Edge sign-in** to test a method.
+   To renew a session, choose **Sign in** or **Sign in again**, complete MFA
+   in the browser and click **I've signed in** once the report page loads.
+   Exports can use Edge with your Windows account if a saved session is missing,
+   expired or rejected during the initial sign-in check. Edge uses one browser.
+
+   Tick the reports, optionally enter routes (blank selects all), and click
+   **Start export**. Files land in a run folder named for the
    day, the source and environment, and the TSMIS site, e.g.
    `output\2026-11-13 ssor-prod main-site\highway_log\`. Progress, counts, and a
    live log are shown; use **Skip route** for a slow route, **Pause** to hold
@@ -232,15 +238,20 @@ them. An app-owned destination may also contain `.tsmis-owned.json` at its root;
 that small marker is intentionally separate because Settings ▸ *Delete all
 reports…* uses it to prove the folder is safe to delete.
 
-**Fast mode** (experimental): tick **⚡ Fast mode** and choose how many browsers
-to run in parallel. Each one uses ~0.5 GB RAM — 3–4 is a good number; higher
-counts give a bigger speedup on a well-resourced PC. Fast mode needs a saved
-login, and **Skip route** is off while it runs.
+See the [comparison coverage and remaining work](docs/comparison-coverage.md)
+for the exact reports each comparison supports. Rebuild older Three Days and
+Three-way results once to verify their saved counts against their workbooks.
+
+**Fast mode** (experimental) runs multiple browsers using your saved session.
+Tick **⚡ Fast mode** and choose a browser count. Allow about 0.5 GB RAM per
+browser and start with 3–4 if the PC has room. **Skip route** is unavailable
+while multiple browsers run. If an export switches to Edge automatic sign-in,
+it uses one browser and **Skip route** works again.
 
 **If something goes wrong:** Settings ▸ Debugging ▸ **Save support bundle…** saves
 one zip with the logs, run reports and settings — it includes this PC's name and
-folder paths, but never your login. Send it to whoever gave you the app, with a
-note of what you clicked and what happened.
+folder paths. Review it before sending to approved support staff. Include the
+steps that led to the problem.
 
 ---
 
@@ -349,9 +360,8 @@ logic, fast mode, and packaging — see [`docs/project-guide.md`](docs/project-g
 
 ## Known limitations
 
-- **The app is unsigned.** Windows SmartScreen / Defender and corporate DLP may
-  flag it on first run. Unblock the zip before extracting (Properties → Unblock)
-  and choose **More info → Run anyway**. Code-signing is the planned fix.
+- **Windows publisher warnings.** Unsigned builds may trigger SmartScreen or
+  your organization's application controls. Ask IT about approved installation.
 - **The standard build needs a browser installed.** It drives the machine's Chrome
   or Edge and does not bundle one — use the *with-browser* download for
   machines where that's a problem.

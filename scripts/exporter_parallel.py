@@ -55,6 +55,7 @@ from common import (
     new_authed_browser,
     preflight,
     require_signed_in,
+    require_site_params,
     select_report,
 )
 from events import Events, RunResult
@@ -62,7 +63,10 @@ from events import Events, RunResult
 # sequential engine, so a per-report fix benefits both.
 from exporter import (
     _can_resume,
+    run_export,
+    run_export_combined,
     _combined_output_dirs,
+    _confirm_initial_signin,
     _process_route,
     _process_route_combined,
     _record,
@@ -152,7 +156,7 @@ def _preflight_once(spec, events):
     never managed Edge unless nothing else runs), so the session is validated
     in the same browser the workers will use."""
     with sync_playwright() as p:
-        browser, _ctx, page = new_authed_browser(p, parallel=True)
+        browser, _ctx, page = new_authed_browser(p, parallel=True, saved_only=True)
         try:
             # Poll the cancel signal during sign-in so a Stop aborts within ~1s
             # instead of waiting out the full budget; bail clean (no AuthError) on
@@ -161,11 +165,7 @@ def _preflight_once(spec, events):
             if events.is_cancelled():
                 log.info("parallel preflight cancelled during sign-in")
                 return
-            require_signed_in(
-                page,
-                "Sign-in didn't complete - the saved session may be expired, "
-                "or automatic sign-in isn't available on this PC. Please log in.",
-            )
+            _confirm_initial_signin(page, browser is _ctx, events)
             events.on_log("Logged in. Checking the report form...")
             preflight(page, spec.label, spec.data_value)
         finally:
@@ -221,7 +221,7 @@ def _retry_failed_sequential(spec, events, result, out_dir, timeout_ms):
     with sync_playwright() as p:
         # Same parallel channel as the workers (already validated by the
         # preflight) — not managed Edge.
-        browser, _ctx, page = new_authed_browser(p, parallel=True)
+        browser, _ctx, page = new_authed_browser(p, parallel=True, saved_only=True)
         try:
             _retry_failed_routes(page, spec, events, result, out_dir, timeout_ms)
         finally:
@@ -250,13 +250,12 @@ def run_export_parallel(spec, events=None, *, workers=None, routes=ROUTES,
     # by Windows on managed Caltrans PCs). That profile can only be open in ONE
     # browser at a time, so device mode caps fast mode to a single worker.
     if not has_valid_auth():
-        events.on_log("No saved session - will try signing in automatically "
-                      "using this PC's work account (Microsoft Edge).")
-        if n > 1:
-            events.on_log("Automatic sign-in supports one browser at a time - "
-                          "running with 1 browser. Save a login to use fast mode.")
-            log.info("parallel: device sign-in mode caps workers %d -> 1", n)
-            n = 1
+        # Device sign-in has one profile. A single serial pass avoids a
+        # separate preflight browser and a second sign-in for the worker.
+        events.on_log("Fast mode needs a saved sign-in. Using one Edge browser.")
+        return run_export(spec, events, routes=routes, out_dir=out_dir,
+                                timeout_ms=timeout_ms or fast_report_timeout_ms(),
+                                retry_timeout_ms=retry_timeout_ms)
     timeout_ms = timeout_ms or fast_report_timeout_ms()
     retry_timeout_ms = retry_timeout_ms or retry_report_timeout_ms()
 
@@ -308,7 +307,7 @@ def run_export_parallel(spec, events=None, *, workers=None, routes=ROUTES,
         try:
             wevents.on_status(wevents.worker_no, "Starting browser…")
             with sync_playwright() as p:
-                browser, _ctx, page = new_authed_browser(p, parallel=True)
+                browser, _ctx, page = new_authed_browser(p, parallel=True, saved_only=True)
                 try:
                     wevents.on_status(wevents.worker_no, "Opening TSMIS + signing in…")
                     navigate_with_auth(page, should_cancel=wevents.is_cancelled)
@@ -319,6 +318,7 @@ def run_export_parallel(spec, events=None, *, workers=None, routes=ROUTES,
                         "Sign-in didn't complete - the session may have "
                         "expired. Please log in.",
                     )
+                    require_site_params(page)
                     select_report(page, spec.label, spec.data_value)  # arm this worker's form
                     while not stop.is_set():
                         _wait_while_paused(events)       # B1: hold between routes
@@ -462,7 +462,7 @@ def _retry_failed_combined_sequential(base, targets_for, ordered_results, events
     _retry_failed_sequential; the fresh page must be armed here because the
     combined retry helper assumes an already-armed form."""
     with sync_playwright() as p:
-        browser, _ctx, page = new_authed_browser(p, parallel=True)
+        browser, _ctx, page = new_authed_browser(p, parallel=True, saved_only=True)
         try:
             navigate_with_auth(page, should_cancel=events.is_cancelled)
             if events.is_cancelled():
@@ -472,6 +472,7 @@ def _retry_failed_combined_sequential(base, targets_for, ordered_results, events
                 "Sign-in didn't complete - the session may have expired. "
                 "Please log in.",
             )
+            require_site_params(page)
             select_report(page, base.label, base.data_value)
             _retry_failed_combined(page, base, targets_for, ordered_results,
                                    events, timeout_ms)
@@ -506,13 +507,12 @@ def run_export_parallel_combined(specs, events=None, *, workers=None, routes=ROU
                          f"{[s.data_value for s in specs]}")
     n = resolve_worker_count(workers)
     if not has_valid_auth():
-        events.on_log("No saved session - will try signing in automatically "
-                      "using this PC's work account (Microsoft Edge).")
-        if n > 1:
-            events.on_log("Automatic sign-in supports one browser at a time - "
-                          "running with 1 browser. Save a login to use fast mode.")
-            log.info("parallel combined: device sign-in mode caps workers %d -> 1", n)
-            n = 1
+        # Device sign-in has one profile. A single serial pass avoids a
+        # separate preflight browser and a second sign-in for the worker.
+        events.on_log("Fast mode needs a saved sign-in. Using one Edge browser.")
+        return run_export_combined(specs, events, routes=routes, out_dirs=out_dirs,
+                                timeout_ms=timeout_ms or fast_report_timeout_ms(),
+                                retry_timeout_ms=retry_timeout_ms)
     timeout_ms = timeout_ms or fast_report_timeout_ms()
     retry_timeout_ms = retry_timeout_ms or retry_report_timeout_ms()
     src, env = get_site()
@@ -577,7 +577,7 @@ def run_export_parallel_combined(specs, events=None, *, workers=None, routes=ROU
         try:
             wevents.on_status(wevents.worker_no, "Starting browser…")
             with sync_playwright() as p:
-                browser, _ctx, page = new_authed_browser(p, parallel=True)
+                browser, _ctx, page = new_authed_browser(p, parallel=True, saved_only=True)
                 try:
                     wevents.on_status(wevents.worker_no, "Opening TSMIS + signing in…")
                     navigate_with_auth(page, should_cancel=wevents.is_cancelled)
@@ -588,6 +588,7 @@ def run_export_parallel_combined(specs, events=None, *, workers=None, routes=ROU
                         "Sign-in didn't complete - the session may have "
                         "expired. Please log in.",
                     )
+                    require_site_params(page)
                     select_report(page, base.label, base.data_value)
                     while not stop.is_set():
                         _wait_while_paused(events)

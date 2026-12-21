@@ -16,7 +16,6 @@ import dataclasses
 import sys
 import tempfile
 import threading
-import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,10 +55,6 @@ class _Q:
         self.items.append(item)
 
 
-def _spec(label, subdir):
-    return types.SimpleNamespace(label=label, subdir=subdir)
-
-
 @dataclasses.dataclass
 class _RealSpec:
     """A minimal dataclass spec for the REAL _run_specs path (it does
@@ -79,11 +74,12 @@ def _run_batch(report_results, promote=True):
     simulates the store-swap outcome (P2-B01: True = promoted, False = a complete report
     whose swap failed -> previous_preserved). Returns (marked_done_envs, batch_done)."""
     q = _Q()
-    manifest = {"steps": [{"src": "ssor", "env": "prod", "status": "pending"}],
-                "dest": None, "fast": False, "workers": 1, "auto_consolidate": False}
+    keys = ["ramp_summary", "ramp_detail"][:len(report_results)]
+    assert len(keys) == len(report_results)
+    manifest = gw.batch_manifest.build(keys, [("ssor", "prod")], False, 1, False, str(ROOT))
     w = gw.BatchWorker(manifest, q, threading.Event(), threading.Event(), threading.Event())
-    specs = [_spec(f"R{i}", f"sub{i}") for i in range(len(report_results))]
-    w._specs = lambda: specs
+    specs = w._specs()
+    w._proof = lambda *_a: "verified"
     w._step_views = lambda *_a: []
     marked = []
 
@@ -97,10 +93,12 @@ def _run_batch(report_results, promote=True):
             r.artifact = (gw.outcome.artifact_after_store(r.completion, in_store=True)
                           if promote else gw.outcome.PREVIOUS_PRESERVED)
             results.append((s, r))
+            _self._batch_checkpoint([s], r, (1, 2))
 
     with _patch(gw.ExportWorker, "_run_specs", rs), \
          _patch(gwx, "set_site", lambda *_a: None), \
          _patch(gwx, "get_site", lambda: ("ssor", "prod")), \
+         _patch(gw.batch_manifest, "save", lambda _m: None), \
          _patch(gw.batch_manifest, "mark_done", lambda _m, s, e: marked.append((s, e))), \
          _patch(gw.batch_manifest, "is_complete", lambda _m: bool(marked)):
         w.run()
@@ -174,7 +172,7 @@ def _b02_no_stale_leak():
     failed (auth) run — and asserts the second run_ended cannot reuse the first."""
     print("P1-B02 (round 2) -- a failed run cannot reuse a prior success's outcome:")
     fake_manifest = {"steps": [{"src": "ars", "env": "test", "status": "pending"}],
-                     "fast": False, "workers": 1}
+                     "dest": str(ROOT), "fast": False, "workers": 1}
 
     class _FakeBatchWorker:
         def __init__(self, *a, **k):
@@ -204,8 +202,7 @@ def _b02_no_stale_leak():
     # Run 2 FAILS via the error terminal path (auth) -> _end_task with no current outcome.
     while not a._out.empty():
         a._out.get()
-    with _patch(ga, "clear_auth", lambda: None):
-        a._on_error(("auth", "session expired"))
+    a._on_error(("auth", "session expired"))
     re2 = _last_run_ended(a)
     check("run 2 (failed) -> run_ended is NOT the prior success", re2.get("completion") != oc.COMPLETE)
     check("...it is failed / previous_preserved",
@@ -219,12 +216,11 @@ def _b02_two_env_partial():
     terminal lifecycle — exactly the path Codex reproduced as wrongly 'failed'."""
     print("P1-B02 (round 3) -- env1 complete then env2 fatal -> partial + env2 resumable:")
     q = _Q()
-    manifest = {"steps": [{"src": "ssor", "env": "prod", "status": "pending"},
-                          {"src": "ars", "env": "prod", "status": "pending"}],
-                "dest": None, "fast": False, "workers": 1, "auto_consolidate": False}
+    manifest = gw.batch_manifest.build(["ramp_summary"], [("ssor", "prod"), ("ars", "prod")],
+                                       False, 1, False, str(ROOT))
     w = gw.BatchWorker(manifest, q, threading.Event(), threading.Event(), threading.Event())
-    spec = _spec("R1", "sub1")
-    w._specs = lambda: [spec]
+    spec = w._specs()[0]
+    w._proof = lambda *_a: "verified"
     w._step_views = lambda *_a: []
     calls = {"n": 0}
 
@@ -234,6 +230,7 @@ def _b02_two_env_partial():
             r = _rr(saved=5)                                  # env1 complete + promoted
             r.completion, r.artifact = gw.outcome.COMPLETE, gw.outcome.PROMOTED
             results.append((spec, r))
+            _self._batch_checkpoint([spec], r, (1, 2))
         else:
             raise gw.AuthError("session expired")            # env2 fatal terminal
 
@@ -245,6 +242,7 @@ def _b02_two_env_partial():
     with _patch(gw.ExportWorker, "_run_specs", rs), \
          _patch(gwx, "set_site", lambda *_a: None), \
          _patch(gwx, "get_site", lambda: ("ssor", "prod")), \
+         _patch(gw.batch_manifest, "save", lambda _m: None), \
          _patch(gw.batch_manifest, "mark_done", _mark), \
          _patch(gw.batch_manifest, "is_complete",
                 lambda m: all(s["status"] == "done" for s in m["steps"])):
@@ -258,9 +256,8 @@ def _b02_two_env_partial():
     # Replay the worker's queue through a REAL GuiApi terminal lifecycle.
     a = _lifecycle_api()
     a._task = "batch"
-    with _patch(ga, "clear_auth", lambda: None):
-        for kind, payload in q.items:
-            a._handle(kind, payload)
+    for kind, payload in q.items:
+        a._handle(kind, payload)
     re = _last_run_ended(a)
     check("the batch terminal is PARTIAL (env1's work completed), not wholly failed",
           re.get("completion") == oc.PARTIAL)

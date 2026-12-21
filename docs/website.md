@@ -4,20 +4,16 @@ A single-screen marketing/landing page for TSMIS Reports Exporter, served by
 **GitHub Pages** from the **`gh-pages`** branch at
 `https://eaglebearerys.github.io/TSMIS-Reports-Exporter/`.
 
-> **The address moved with the account rename (2026-10-12).** A GitHub Pages site
-> lives under the owner's name and, unlike a repository, an old Pages address does
-> NOT redirect: `yunusshaikh7.github.io/TSMIS-Reports-Exporter/` stopped working
-> that day. Checked 2026-11-13: Pages reports the site built at the new address,
-> while the repository's own *Website* field still showed the old one — and the
-> page's canonical link, Open Graph URL, sitemap and Search Console property were
-> written for the old address. Re-point those on the `gh-pages` branch and in the
-> repository settings before sharing the link.
+The December 2026 refresh uses
+[the current account](https://github.com/EagleBearerYS/TSMIS-Reports-Exporter)
+in the repository homepage, release API, links, canonical and social URLs,
+robots file and sitemap. The former Pages address stopped resolving after
+the account rename. Share the [current address](https://eaglebearerys.github.io/TSMIS-Reports-Exporter/).
+Any external search-console property needs separate verification.
 
-It is deliberately **separate from `main`**: `gh-pages` is an orphan branch that
-holds *only* the site, so the app code and the `docs/` knowledge library never mix
-with web assets. The repo's "About → Website" and the SignPath Foundation
-application both point at this URL (a real, indexable homepage was a SignPath
-eligibility requirement).
+The orphan branch `gh-pages` holds the public site. Keep the repository's
+**About → Website** field in sync with its Pages address and use that
+address in applications for code signing.
 
 ## Branch contents (`gh-pages` root)
 
@@ -38,15 +34,15 @@ is why the canonical URL and OG tags use that path.
 
 ## Layout & behavior
 
-- **Single screen, no scroll.** A flex column (`nav` / `hero` / `footer`) pinned to
-  `100vh`; the hero is a two-column grid (copy left, framed screenshot right).
-  Verified to fit at 1366×768 and 1900×950 in both themes. Below 860px it stacks
-  and scrolls normally (forcing fixed height there would crop content).
+- **Layout.** A two-column desktop layout fits 1366 × 768 and 1900 × 950.
+  Smaller screens can scroll. Below 860 px the copy and screenshot stack.
+  The system font stack removes the Google Fonts dependency. A quick-start
+  link goes to Usage and the navigation links to comparison coverage.
 - **Download button** resolves the latest **standard `…-win64.zip`** live via the
   GitHub releases API (`/repos/:owner/:repo/releases/latest`, matches the asset
   ending `-win64.zip`, excludes `-with-browser`/`-batch-source`). The `href`
   falls back to the `/releases/latest` page, so it still works with JS off or the
-  API unreachable. A "Latest release: vX.Y.Z" label is filled from the same call.
+  API unreachable. The same response fills in the version beside the button.
 - **Theme toggle** cycles **System → Light → Dark** (nav, top-right). Preference is
   stored in `localStorage["tsmis-site-theme"]`; an inline `<head>` script applies
   the effective theme before first paint (no flash). CSS keys off
@@ -58,11 +54,12 @@ is why the canonical URL and OG tags use that path.
 
 `tools/screenshots.py` (on `main`) renders the real GUI (`scripts/ui`) in its
 built-in `#mock` mode, both themes at 3× device scale, and composes the OG card —
-outputs to `docs/` (`screenshot-light.png`, `screenshot-dark.png`, `og-image.png`).
+uses the current `version.py` and route list with synthetic ARS / Prod
+sign-in and export status, then writes to `docs/` (`screenshot-light.png`, `screenshot-dark.png`, `og-image.png`).
 The README uses the `docs/` copies; the website keeps its own copies at the
 `gh-pages` root. After regenerating, copy the three files onto `gh-pages` (steps in
 `tools/README.md`) **and bump the `?v=` query on the two `og-image.png` meta URLs**
-(`og:image` + `twitter:image`; currently `?v=2`) so social scrapers re-fetch the
+(`og:image` + `twitter:image`; currently `?v=6`) so social scrapers re-fetch the
 card instead of serving their cached copy. Requires Playwright + Chromium
 (`python -m playwright install chromium`).
 

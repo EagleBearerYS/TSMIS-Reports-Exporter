@@ -1,14 +1,11 @@
 # Auth & Sign-in
 
-What this doc covers: how the app signs into TSMIS — the OAuth-token-in-the-hash session model, the signed-in detector, the layered sign-in strategy (silent device sign-in → Edge recapture → Chrome fallback), portability validation, device sign-in mode, Local Network Access pre-grant, the two title-bar login chips, and token-in-log redaction. This is the single hardest part of the app; every trap here was hit in the field.
-
-Code owners: `scripts/common.py` (the auth/nav helpers), `scripts/login.py` (console headed login), `scripts/gui_worker.py` `LoginWorker` (GUI headed login), `scripts/gui_api.py` (`_login_states`, `_device_ok`).
-
-Related docs: [build-and-release.md](build-and-release.md) (browser channels — which browser gets used and why), [lessons.md](lessons.md) (the managed-Edge field-failure narrative in full), [it-and-security.md](it-and-security.md) (work-PC constraints, support-bundle secrecy), [gui.md](gui.md) (GUI threading/queue model that `LoginWorker` posts into).
-
-> **Code-level walkthrough:** [internals/auth-state-machine.md](internals/auth-state-machine.md) — `navigate_with_auth` as an explicit state machine, the recapture chain, device-mode browser handles, and the concurrency rules.
-
----
+The desktop app shows saved and Edge sign-in separately. Start with the
+[quick start](../README.md#usage) for the controls or [§9](#9-reading-the-sign-in-status)
+for the exact states. The [state machine](internals/auth-state-machine.md)
+describes browser ownership and the sign-in loop. `auth_nav.py` owns session
+validation and navigation, `edge_device.py` owns the app's Edge profile and
+`session.py` chooses a browser. `gui_worker_env.py` handles the GUI workers.
 
 ## 1. The session model (why this is hard)
 
@@ -22,7 +19,7 @@ Consequences that drive the whole design:
 - **Reloading the page destroys the in-memory token.** This is why the wrong-env/src check runs *inside* the sign-in loop (see §3), never after success.
 - **The token rides in the URL fragment** for the sub-second between the OAuth redirect committing and the SPA's `history.replaceState` stripping it. It must never reach the screen or a log line — see §8.
 
-The auth file at rest is plaintext JSON (cookies), protected only by NTFS permissions in the user's own app folder. It is git-ignored and **never** added to the support bundle. Windows DPAPI at-rest encryption is a candidate future hardening (noted in `save_auth_state`; see [it-and-security.md](it-and-security.md)).
+The auth file at rest is plaintext JSON (cookies and origin storage), protected only by NTFS permissions in the user's own app folder. It is git-ignored and **never** added to the support bundle. Windows DPAPI at-rest encryption is a candidate future hardening (noted in `save_auth_state`; see [it-and-security.md](it-and-security.md)).
 
 ---
 
@@ -78,8 +75,8 @@ The wrong-env/src reload is allowed **at most once** (`reloaded_for_params`), an
 ## 4. The layered sign-in strategy
 
 **v0.17.0 split the two jobs apart.** Silent **Edge one-click** is no longer part of
-the **Log in** button — it's proven quietly by the **background active-env check**
-(§4a). The button (`gui_worker.LoginWorker.run`) now does one thing: open a HEADED
+the **Sign in** button — it's proven quietly by the **background active-env check**
+(§4a). The button (`gui_worker_env.LoginWorker.run`) now does one thing: open a HEADED
 window so the user completes SSO+MFA and a **portable** session is saved (what fast
 mode needs, what normal exports restore). It opens the **chosen Chromium-class**
 browser — the **Settings ▸ Export browser** pick (`get_preferred_channel()` /
@@ -96,33 +93,40 @@ The **console flow** (`login.py` `_run_login`) mirrors that headed order but —
 **no background worker** — still tries **silent device sign-in first**
 (`try_device_sso_login`) when no explicit pick is set, before the headed window.
 
-### 4a. The background active-env check (`ActiveEnvCheckWorker`, v0.17.0)
+### 4a. Automatic checks and foreground work
 
-On **app start** and on every **env switch**, `gui_api._maybe_active_env_check` quietly
-runs `ActiveEnvCheckWorker` for the **selected** env — but only when a credential path
-likely exists (`has_valid_auth()` OR the Edge profile is primed), so a brand-new user
-triggers no pointless network hits. It calls `new_authed_browser(p)` (a saved file →
-the chosen Chromium browser; **no file → the device Edge context, which PROVES the
-one-click**) and `EnvScanWorker.check_one(…, budget_s=20)` — a **short** sign-in budget
-so a managed PC lights up but an unreachable machine fails fast. It then posts:
+On launch or a change of source, environment or address, the app checks the
+selected pair when it has a usable file or a previously used Edge profile.
+The optional six-environment checks after sign-in and startup use the same
+background worker. One browser visits the selected pair first. It can continue
+through the other five in that order of priority. A sign-in challenge stops the
+scan to avoid repeating prompts. Disabled report types do not count as missing.
+An automatic check reads the report list and can return `listed`. It never
+enters the slower form selection, county-data wait or diagnostic dump. The
+manual scan tests the form as well. Both distinguish unconfirmed targets.
 
-- `("env_access", verdict)` (marked `quiet` — refreshes the Export-tab + matrix flags
-  with no per-combo log line), and
-- `("active_env_done", {seq, signed_in, via_device})` → when sign-in went **via device
-  mode** it sets `_device_ok` (lights the Edge one-click chip, §9) and re-overlays the
-  matrices (`matrix_refresh`).
-
-It runs **outside the single-task gate** (its own `_active_check` flag + an
-`_active_check_seq` supersede token), so it never blocks the Log in / Export buttons and
-never opens the Edge profile while another task holds it; a newer env switch supersedes a
-result still in flight. Quiet on every failure — a failed check just doesn't light the
-chip.
+- `ActiveEnvCheckWorker` owns a thread-local target and a private cancellation
+  event. It never takes or releases a foreground task. A newer selection
+  supersedes earlier checks. Messages must match the current sequence.
+- A comparison or consolidation can continue alongside the check. An export,
+  sign-in or other browser job starts on the first request and interrupts it.
+  A check restoring a file has an independent browser. If Edge's persistent
+  profile is in use, a background thread waits for it to close before launching
+  the accepted job. Stop still works during this handoff. Failure to close
+  within 45 seconds ends the job with guidance. No bridge thread waits.
+- Short checks use a 20-second sign-in loop, a shorter navigation wait and
+  cancellation polling. A timeout is inconclusive. Keep the saved file.
+- **Check saved sign-in** and **Check Edge sign-in** test the named method
+  independently. A saved-file check cannot silently open the shared profile.
+  The explicit **Check all environments** action in Settings is still a
+  cancellable foreground job. It can use up to three isolated saved sessions
+  or one Edge profile.
 
 ### Silent device sign-in (`try_device_sso_login` / `open_edge_device_context`)
 
 Reopens the app-owned **persistent Edge sign-in profile** (`EDGE_LOGIN_PROFILE_DIR`) headless and clicks "Caltrans Azure AD" (inside `navigate_with_auth`). **The one-click Windows sign-in lives in that profile** — a fresh cookie-free Edge context does NOT get it, and Chrome never does (manual credentials).
 
-- The profile is **primed by the headed Edge login** — first-ever use still needs one headed sign-in.
+- A headed Edge sign-in can prime the profile. Use **Check Edge sign-in** to test whether this PC can sign in silently.
 - Each known profile dir is tried in turn (`_known_edge_profile_names` — `Default` + any `Profile N`; managed Edge may have moved the session into a work profile).
 - The profile can be open in **ONE browser at a time** — the classic failure here is "profile already in use." Callers must not hold two of these concurrently.
 - `open_edge_device_context` returns `(ctx, page)` with the context left **OPEN**; `ctx.close()` shuts the whole persistent browser down. It raises `AuthError` (listing the profiles tried) when nothing signs in.
@@ -132,14 +136,17 @@ Reopens the app-owned **persistent Edge sign-in profile** (`EDGE_LOGIN_PROFILE_D
 When the silent path doesn't yield a portable session and the user signs in headed via Edge, the session is captured **three ways in order** (managed Edge may abandon Playwright's profile when it switches into a work profile mid-login):
 
 1. **From the live context** — `capture_storage_state_if_logged_in(ctx)` if a still-open page is signed in.
-2. **CDP re-attach** — `launch_edge_login_context` enables a `--remote-debugging-port`; if Edge preserves it across the work-profile switch, `capture_edge_login_state_over_cdp` reconnects (`connect_over_cdp`, `is_local=True`, `no_defaults=True`) and reads the state.
+2. **Optional CDP re-attach** — the normal GUI launch leaves CDP off. Without a local endpoint the helper returns immediately.
 3. **Reopen the profile tree headless** — `capture_edge_login_state_from_profiles` relaunches each known persistent profile headless and reads the session off disk.
 
 Full managed-Edge field story (the relaunch-into-work-profile `TargetClosedError`, what did NOT help) → [lessons.md](lessons.md).
 
 ### Portability validation — PRT/wia rejection (`storage_state_is_portable`)
 
-**Every Edge capture is validated before saving.** The state is restored into a *fresh headless context* and must actually log in — exactly as the engine will use it.
+**Every capture must pass the same eligibility checks as a saved session.**
+An empty or expired capture cannot overwrite a usable file. Cancellation during
+the Windows permission step also keeps the prior file.
+**Edge captures have a further portability check.** The state is restored into a *fresh headless context* and must actually log in — exactly as the engine will use it.
 
 Managed Edge work profiles can sign in via the **Windows device broker (PRT)**: `amr: ["wia"]`, an `ESTSAUTH` stub with no payload. Such cookies *look* captured but can't log in anywhere else. A capture that fails the round-trip is **rejected** with a clear message, and the flow falls back to another browser instead of saving a dud auth file. The check errs conservatively: any exception ⇒ "NOT portable."
 
@@ -160,19 +167,26 @@ Historical dead-ends (do not re-try without reason): removing mid-login polling,
 
 ---
 
-## 6. Device sign-in mode (no saved file)
+## 6. Export sign-in and recovery
 
-If silent sign-in **works but the captured state is device-bound** (not portable), **nothing is saved** and the app enters **device sign-in mode**:
+The GUI tries a usable saved file first. Otherwise `new_authed_browser`
+uses the app's persistent Edge profile with the Windows work account. Edge
+runs one browser. Fast mode uses isolated contexts restored from a saved
+file. A device-only interactive sign-in does not prove silent reuse. The next
+successful automatic check or export supplies that proof.
 
-- GUI message `login_device_ok` → `gui_api._device_ok = True`. (Also set to True when an actual run signs itself in via device mode.)
-- Exports don't need an auth file — **engines no longer hard-require it.** `new_authed_browser(p)` restores the saved session when one is valid; otherwise it falls into device mode (`open_edge_device_context`), and the persistent context **doubles as the browser handle** (`.close()` shuts it down). `_recover()` re-auths the same way mid-run.
-- `has_valid_auth()` logs a notice instead of raising; the `.bat` export menus print a note rather than exiting; the GUI offers to start anyway.
+If the initial saved sign-in fails **before route work**, `ExportWorker`
+remembers the rejected file revision and exact site address in this process,
+keeps the file and retries the same report group once with Edge. This includes
+paired Excel/PDF runs and fast mode. Live source and environment checks apply to
+the initial page, fast workers and recovery. An explicit access denial, a wrong
+target, an unreachable site or an error during route work does not trigger that
+retry. Existing mid-run recovery remains with the export engine.
 
-**Device mode caps fast mode to 1 worker.** The Edge profile can only be open in one browser at a time, so real parallelism needs a *saved* login. The GUI greys the Fast-mode checkbox out without one and says why. (Within `new_authed_browser`, `parallel` is moot in device mode — it's single-browser by definition.)
-
-`require_valid_auth()` still validates the file *shape* (exists, valid JSON, `cookies`/`origins` are lists) and backs `has_valid_auth()` / the GUI status dot. On `AuthError` from a run, `cli.py` clears the stale file and guides re-login; the GUI shows a re-login dialog.
-
----
+If neither method works, choose **Sign in**, complete any prompts and click
+**I've signed in** on reaching the report page. Re-run the same selection.
+**Forget saved sign-in** in Settings removes only the portable file. A GUI check
+never deletes it. The legacy console entry points have their own sign-in flow.
 
 ## 7. Local Network Access pre-grant (`_LNA_ARGS`, `_new_app_context`)
 
@@ -192,36 +206,47 @@ The OAuth access token rides in the URL **fragment**. `page_url_for_display(page
 
 ---
 
-## 9. The two title-bar login chips (`_login_states`, v0.10.4)
+## 9. Reading the sign-in status
 
-The title bar shows the **two sign-in paths separately** so the user can tell which one is live:
+The title bar opens the details for the current selection. The export summary
+shows both methods side by side. **Setup ready** refers to installed browsers,
+report tools and folder access. It does not indicate that TSMIS accepted a session.
 
-| Chip | Source | States |
-|---|---|---|
-| **Saved login** | the auth file (`tsmis_auth.json`) | valid / missing; age (hours) in the tooltip. This is what exports *restore* and is **required for fast mode**. |
-| **Edge one-click** | the persistent Edge sign-in profile | green = silent device sign-in **proven this session** (`_device_ok`) — now lit hands-free by the **background active-env check** (§4a) on start / env switch, as well as by an actual sign-in; amber = the Edge sign-in profile **exists but is unproven** (`primed` — the profile dir is non-empty); grey = never set up. |
+| Status | Meaning and next step |
+|---|---|
+| None | No saved session. Export can try Edge with one browser. |
+| Saved | A usable storage file exists. Its age describes when it was saved. Check it for live access. |
+| Verified | A check or export reached the signed-in page for this selection. The time is the last success. Access can expire later. |
+| Expired | All cookies have a known elapsed expiry and no other stored origin data can keep the session alive. Renew it with **Sign in**. |
+| Unreadable | The file is damaged, empty or unusable. Save a new session. |
+| Needs sign-in / Sign in again | A check did not complete or the site rejected the file. MFA or expiration is possible. |
+| Not checked / Signed in manually | Silent Edge access has yet to be proved. Choose **Check Edge sign-in**. |
+| Offline | Check connectivity or VPN. The file stays in place. |
+| Access denied / Wrong site | Check account permissions or the selected site's address. |
+| Checking | Start work immediately. A local comparison needs no TSMIS access. |
 
-`gui_api._login_states()` → snapshot key `logins` = `{"file": {"valid", "age_h"}, "device": {"ok", "primed"}}`. **Cheap stat calls only** — the device path is only ever *proven* by an actual sign-in (the gated background active-env check is one such prover), never probed eagerly here (probing it would open the profile and risk the "already in use" failure).
-
----
+`_login_states()` supplies local eligibility, file age, the last outcome and
+check time for each method. It never returns cookie values or page contents.
+Switching targets clears live proof. The latest check is advisory and a new
+export still verifies its own target. See `build/check_signin_readiness.py`.
 
 ## 10. Key symbols quick reference
 
 | Symbol | File | Role |
 |---|---|---|
-| `navigate_with_auth` | common.py | open page + drive the OAuth/SAML sign-in loop |
-| `_CONFIG_JS` / `_site_params_ok` | common.py | read CONFIG by bare identifier; wrong-env detection |
-| `_SIGNED_IN_JS` / `is_logged_in` | common.py | post-auth UI signal detection (`checkVisibility`) |
-| `try_device_sso_login` / `open_edge_device_context` | common.py | silent device sign-in via persistent Edge profile |
-| `launch_edge_login_context` / `capture_edge_login_state_over_cdp` / `capture_edge_login_state_from_profiles` | common.py | headed Edge recapture (live → CDP → disk) |
-| `storage_state_is_portable` | common.py | PRT/wia device-bound capture rejection |
-| `new_authed_browser` | common.py | engine browser: saved session OR device mode |
-| `_LNA_ARGS` / `_new_app_context` / `LOGIN_BROWSER_ARGS` / `new_login_context` | common.py | Local Network Access pre-grant (automated + headed) |
-| `page_url_for_display` / `auth_state` / `dump_auth_failure` | common.py | token redaction + failure diagnostics |
-| `require_valid_auth` / `has_valid_auth` / `clear_auth` / `save_auth_state` | common.py | auth-file shape validation + lifecycle |
+| `navigate_with_auth` | auth_nav.py | open page + drive the OAuth/SAML sign-in loop |
+| `_CONFIG_JS` / `_site_params_ok` | auth_nav.py | read CONFIG by bare identifier; wrong-env detection |
+| `_SIGNED_IN_JS` / `is_logged_in` | auth_nav.py | post-auth UI signal detection (`checkVisibility`) |
+| `try_device_sso_login` / `open_edge_device_context` | edge_device.py | silent device sign-in via persistent Edge profile |
+| `launch_edge_login_context` / `capture_edge_login_state_over_cdp` / `capture_edge_login_state_from_profiles` | edge_device.py | headed Edge recapture (live → CDP → disk) |
+| `storage_state_is_portable` | edge_device.py | PRT/wia device-bound capture rejection |
+| `new_authed_browser` | session.py | engine browser: saved session OR device mode |
+| `_LNA_ARGS` / `_new_app_context` / `LOGIN_BROWSER_ARGS` / `new_login_context` | browser_channels.py | Local Network Access pre-grant (automated + headed) |
+| `page_url_for_display` / `auth_state` / `dump_auth_failure` | auth_nav.py | token redaction + failure diagnostics |
+| `require_valid_auth` / `has_valid_auth` / `clear_auth` / `save_auth_state` | auth_nav.py | auth-file shape validation + lifecycle |
 | `_run_login` / `_login_with_browser` | login.py | console headed login (keeps silent-first; no background worker) |
-| `LoginWorker` (`_run_login_in_browser`, `_try_edge_persistent_login`, `_any_logged_in`) | gui_worker.py | GUI headed portable-capture (chosen Chromium first, Edge recapture fallback); "no open tabs" = window-closed signal |
-| `ActiveEnvCheckWorker` / `EnvScanWorker.check_one` | gui_worker.py | the quiet single-combo background check (§4a) — proves one-click + refreshes report flags |
+| `LoginWorker` (`_run_login_in_browser`, `_try_edge_persistent_login`, `_any_logged_in`) | gui_worker_env.py | GUI headed portable-capture (chosen Chromium first, Edge recapture fallback); "no open tabs" = window-closed signal |
+| `ActiveEnvCheckWorker` / `EnvScanWorker.check_one` | gui_worker_env.py | the background selected-site or six-site check (§4a) — proves one-click + refreshes report flags |
 | `_login_states` / `_device_ok` / `_maybe_active_env_check` / `_export_browser_view` | gui_api.py | the two title-bar chips, the background-check trigger/gating, the export-browser indicator |
 
 **The "no open tabs" rule (`LoginWorker`):** the reliable "user closed the window" signal is that **no tabs remain open** in the context (the SSO flow always keeps ≥1 tab), with a long all-calls-failing streak (`blips >= 20`, ~6 s) as a backstop. It does NOT treat the original page closing, a connection blip, or a single transient `ctx.cookies()` error as "closed" — that caused a false "cancelled" that slammed the window shut the instant a password went through.

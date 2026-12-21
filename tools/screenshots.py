@@ -22,6 +22,7 @@ Requires Playwright (already a project dependency) with Chromium installed:
 from __future__ import annotations
 
 import base64
+import sys
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -29,15 +30,32 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parent.parent
 UI = (ROOT / "scripts" / "ui" / "index.html").as_uri() + "#mock"
 OUT = ROOT / "docs"
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
-# Pick four reports, hide the mock "update available" pill, and clear the log so
-# the capture reads as a real, tidy export rather than the mock's demo state.
+from routes import ROUTES  # noqa: E402
+from version import __version__  # noqa: E402
+
+# Only the local preview receives these synthetic status values. Reuse
+# the release identity, route catalogue and real renderers for every shot.
 CLEAN_JS = """
-() => {
-  const u = document.getElementById('btnUpdate'); if (u) u.style.display = 'none';
-  const boxes = document.querySelectorAll('#reportList input[type=checkbox]');
-  [0,1,2,3].forEach(i => { if (boxes[i] && !boxes[i].checked) boxes[i].click(); });
-  const c = document.getElementById('btnClearLog'); if (c) c.click();
+({ version, routes }) => {
+  S.init.routes = routes;
+  $("appVersion").textContent = "v" + version;
+  $("selSource").value = "ars";
+  $("selEnv").value = "prod";
+  Object.assign(S.st, {
+    update: {phase: "idle"}, authed: true, login_label: "Sign in again",
+    logins: {file: {valid: true, status: "saved", result: "ok", age_h: 0.1},
+             device: {ok: false, primed: false}},
+    env_access: {"ars-prod": {status: "ok", label: "ARS / Prod", reports: {}}}
+  });
+  const boxes = document.querySelectorAll("#reportList input[type=checkbox]");
+  for (const i of [0,1,2,3]) boxes[i].checked = true;
+  paintState();
+  renderPreflight();
+  clearLog();
+  appendLog("Export selection saved: ARS / Prod.");
+  appendLog("Sign-in check finished: the saved sign-in still works.");
 }
 """
 
@@ -54,7 +72,6 @@ def og_html(dark_shot: Path) -> str:
     b64 = base64.b64encode(dark_shot.read_bytes()).decode("ascii")
     shot_src = f"data:image/png;base64,{b64}"
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
 <style>
   * {{ box-sizing: border-box; margin: 0; }}
   body {{ width: 1200px; height: 630px; overflow: hidden; display: grid;
@@ -83,8 +100,8 @@ def og_html(dark_shot: Path) -> str:
 </style></head><body>
   <div class="left">
     <div class="brand"><span class="logo">TS</span><b>TSMIS Exporter</b></div>
-    <h1>Bulk-export every<br><span class="grad">Caltrans TSMIS route</span></h1>
-    <p>All 250+ California routes, in one click.</p>
+    <h1>Export and<br>compare<br><span class="grad">TSMIS reports</span></h1>
+    <p>Caltrans reports for 250+ state routes.</p>
     <div class="tags"><span class="tag">Open source</span><span class="tag">Windows</span></div>
   </div>
   <div class="right"><div class="shot"><div class="bar"><i></i><i></i><i></i></div>
@@ -104,8 +121,11 @@ def main() -> None:
             )
             page = ctx.new_page()
             page.goto(UI, wait_until="networkidle")
-            page.wait_for_timeout(2500)
-            page.evaluate(CLEAN_JS)
+            page.wait_for_function("S.st && !S.st.checks_running && S.st.update.phase === 'available'")
+            page.evaluate(CLEAN_JS, {"version": __version__, "routes": ROUTES})
+            assert page.locator("#pfFile").inner_text() == "Verified"
+            assert page.locator("#btnUpdate").is_hidden()
+            assert "ars-prod" in page.locator("#preflightRows").inner_text()
             page.wait_for_timeout(600)
             page.screenshot(path=str(OUT / f"screenshot-{theme}.png"))
             ctx.close()

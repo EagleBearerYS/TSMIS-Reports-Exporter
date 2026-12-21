@@ -20,6 +20,8 @@ it added:
   * a representation-only cell is still counted, still `D`, still in every
     published total - and is now also reported separately;
   * a substantive change in the same column is never folded into that class;
+  * correcting the Unicode label (E11) changes only the Summary subtotal,
+    in both the values and live-formulas workbooks;
   * turning the label off reproduces byte-for-byte the same cells, state
     masks, counts and typed outcome, so no verdict can depend on it;
   * the five audited vs-TSN families declare the column, and the TSMIS-vs-TSMIS
@@ -36,6 +38,7 @@ import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
@@ -99,6 +102,30 @@ for label, left, right in SUBSTANTIVE:
           not representation_only(left, right), f"{left!r} vs {right!r}")
 check("  two equal cells are never in the class (it labels DIFFERENCES)",
       not representation_only("A B", "A B"))
+
+print("E11 - a letter, number or mark is not punctuation:")
+# The previous ASCII filter reported EVERY one of these as presentation.
+UNICODE_CHANGES = (
+    ("dropped letter (RB5-R2-FU-001)", "PEÑA ROAD", "PEA ROAD"),
+    ("dropped accented consonant", "CAÑON", "CAON"),
+    ("changed accented vowel", "RÍO RD", "RÓO RD"),
+    ("dropped combining tilde", "CAN\u0303ON", "CANON"),
+    ("changed combining accent", "CAFE\u0301 RD", "CAFE\u0300 RD"),
+    ("changed non-Latin letter", "AΒ ROAD", "AΓ ROAD"),
+    ("dropped Unicode digit", "RTE ١", "RTE"),
+    ("dropped spacing vowel mark", "RD का", "RD क"),
+)
+for label, left, right in UNICODE_CHANGES:
+    check(f"  {label} stays substantive in either direction",
+          not representation_only(left, right)
+          and not representation_only(right, left))
+check("  unchanged accented letters still allow case and punctuation",
+      representation_only("PEÑA ROAD", "Peña/Road"))
+check("  unchanged combining marks still allow spacing",
+      representation_only("CAN\u0303ON RD", "CAN\u0303ONRD"))
+check("  the fix does not admit empty ASCII keys or new case expansions",
+      not representation_only("道", "道-")
+      and not representation_only("Straße", "STRASSE"))
 
 
 # --------------------------------------------------------------------------- #
@@ -194,6 +221,46 @@ try:
           sheet(on, "__CMP_E2_SNAPSHOT_A") == sheet(off, "__CMP_E2_SNAPSHOT_A")
           and sheet(on, "__CMP_E2_SNAPSHOT_B")
           == sheet(off, "__CMP_E2_SNAPSHOT_B"))
+
+    print("E11 - both published flavors against the previous classification:")
+    pairs = [*UNICODE_CHANGES, ("case and punctuation", "PEÑA ROAD", "Peña/Road")]
+
+    def unicode_run(stem):
+        rows = [[["001", str(i), pair[side], "x"]
+                 for i, pair in enumerate(pairs, 1)] for side in (1, 2)]
+        return run_compare(SCHEMA, *rows, True, str(tmp / f"{stem}.xlsx"),
+                           events=Events(), mode="both")
+
+    def cells(path):
+        # Read the formulas themselves, not their (as yet empty) caches.
+        wb = load_workbook(path, read_only=True, data_only=False)
+        try:
+            return {(ws.title, cell.coordinate): cell.value
+                    for ws in wb for row in ws for cell in row
+                    if cell.value is not None}
+        finally:
+            wb.close()
+
+    with patch("compare_core.representation_only", return_value=True):
+        old = unicode_run("previous")
+    new = unicode_run("corrected")
+    check("  all Unicode changes remain counted with the same typed verdict",
+          old.status == new.status == "ok" and old.verdict == new.verdict == "diff"
+          and old.comparison_outcome.counts == new.comparison_outcome.counts
+          and new.comparison_outcome.counts.differing_cells == len(pairs))
+    for flavor, suffix in (("formulas", ".xlsx"), ("values", " (values).xlsx")):
+        previous = tmp / f"previous{suffix}"
+        corrected = tmp / f"corrected{suffix}"
+        before, after = cells(previous), cells(corrected)
+        changed = [key for key in before.keys() | after.keys()
+                   if before.get(key) != after.get(key)]
+        check(f"  {flavor}: only the Summary subset changes, to one cell",
+              disclosure(previous) == str(len(pairs))
+              and disclosure(corrected) == "1"
+              and len(changed) == 1 and changed[0][0] == "Summary", str(changed))
+    masks = [row[-2] for row in sheet(tmp / "corrected (values).xlsx", "Comparison")[1:]]
+    check("  every Description has its D state",
+          len(masks) == len(pairs) and all(mask.startswith("D") for mask in masks))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

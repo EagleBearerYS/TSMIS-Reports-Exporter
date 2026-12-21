@@ -12,7 +12,19 @@ touching.
 
 ## Current status and work
 
-**Current release: v0.58.2 (2026-12-17)** — **Clean Road Highway's 56-column layout of
+**Current release v0.58.3 (2026-12-21)**
+
+- [Sign-in and recovery](auth-and-signin.md) covers background checks, saved
+  sessions, Edge, and export fallback. The desktop header remembers its last
+  source and environment in `config.json`.
+- [GUI](gui.md) and [engine](engine-and-reliability.md) cover startup, selection
+  and batch recovery. See [deployment](it-and-security.md) before sharing.
+- [Comparison coverage and remaining code](comparison-coverage.md) maps the
+  supported reports to the live registry. Older Three Days and
+  Three-way results need a one-time rebuild. See [work-PC checks](work-pc-validation.md)
+  for field verification and the [roadmap](roadmap.md) for decisions.
+
+v0.58.2 (2026-12-17) — **Clean Road Highway's 56-column layout of
 2026-12-15 reads and compares.** The site removed Median Eff Date, Functional Class Code and
 Break Desc from both editions and 15 always-empty columns from the Excel file (74 → 56).
 `clean_road_columns.later_layouts` names each layout by its first export day; every reader

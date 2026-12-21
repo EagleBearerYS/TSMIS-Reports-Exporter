@@ -10,10 +10,10 @@ California state route — sign in once, tick the reports you want, done (see
 | `…-win64-with-browser.zip` | Managed PCs where Edge sign-in misbehaves and Chrome isn't installed | Ships its own **Built-in Chromium** and uses it by default (Settings ▸ Export browser can switch to Google Chrome) |
 | `…-batch-source.zip` | Developers / console fallback | Requires Python 3.11 — `1. setup (one time).bat` installs the libraries **and downloads Chromium** |
 
-Both app zips: unzip into a writable folder with a **short path** (`C:\TSMIS` is
-ideal — Windows and Excel limit how long a file's full path can be) and
-double-click `TSMIS Exporter.exe`.
+For either app zip, check the matching `.sha256` file and extract into a short,
+private, writable path such as `C:\TSMIS`. Open `TSMIS Exporter.exe` and keep
+the folder together. Follow local IT policy for any publisher warning.
 
-First run: if Windows warns about an unknown publisher, choose **More info → Run
-anyway** (in-house unsigned tool). If downloaded as a zip, right-click →
-Properties → **Unblock** before extracting.
+Share the **original release zip**. A used app folder can contain a saved
+session, an Edge profile, logs and reports. See `Start Here.txt` for sign-in
+help and `IT-README.txt` for deployment details.

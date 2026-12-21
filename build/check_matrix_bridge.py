@@ -24,6 +24,7 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
 
 import batch_manifest
 import gui_api
+import gui_settings_api
 import gui_matrix
 import matrix
 import paths
@@ -61,12 +62,12 @@ def main():
     # The matrix workers now live in gui_matrix (P7c) — patch them there, where the
     # mixin dispatch resolves them; clear_auth stays in gui_api.
     saved = (gui_matrix.MatrixCompareWorker, gui_matrix.MatrixBatchExportWorker,
-             gui_matrix.MatrixTsnConsolidateWorker, gui_api.clear_auth,
+             gui_matrix.MatrixTsnConsolidateWorker, gui_settings_api.clear_auth,
              settings.get_batch_dest, settings.CONFIG_FILE, paths.TSN_LIBRARY_ROOT)
     gui_matrix.MatrixCompareWorker = _FakeWorker
     gui_matrix.MatrixBatchExportWorker = _FakeWorker
     gui_matrix.MatrixTsnConsolidateWorker = _FakeWorker
-    gui_api.clear_auth = lambda: None     # no auth-file side effects in the test
+    gui_settings_api.clear_auth = lambda: None     # no auth-file side effects in the test
     settings.get_batch_dest = lambda: str(dest)
     settings.CONFIG_FILE = cfgdir / "config.json"
     # CMP-AUD-010: consolidate_matrix_tsn now RESOLVES the source origin, so the
@@ -312,7 +313,7 @@ def main():
         print("refresh_cell_export does NOT clobber a paused real batch:")
         real = batch_manifest.build(["ramp_summary", "ramp_detail"],
                                     [("ssor", "prod"), ("ars", "prod")],
-                                    fast=False, workers=1, auto_consolidate=False)
+                                    fast=False, workers=1, auto_consolidate=False, dest=str(dest))
         batch_manifest.save(real, mpath)
         before = batch_manifest.load(mpath)
         check("a real batch is pending", bool(batch_manifest.pending(before)))
@@ -495,6 +496,21 @@ def main():
         check("fast toggle persists + snapshot reflects it",
               settings.get_matrix_fast() is True
               and a._state_snapshot()["matrix_fast"]["on"] is True)
+        queued = a._make_job("export", "column", "Today", fast=True)
+        before = a._authed, a._current_job, a._fast_run
+        try:
+            a._authed = False
+            check("a queued job without a saved session shows one browser",
+                  not a._job_view(queued)["fast"] and queued["fast"])
+            a._authed = True
+            check("a saved session enables the queued fast preference",
+                  a._job_view(queued)["fast"])
+            a._current_job = queued
+            a._fast_run = False
+            check("the running job reflects an Edge fallback",
+                  not a._job_view(queued)["fast"])
+        finally:
+            a._authed, a._current_job, a._fast_run = before
         a.set_matrix_fast(False)
         check("formulas toggle off by default", settings.get_matrix_formulas() is False)
         a.set_matrix_formulas(True)
@@ -674,7 +690,7 @@ def main():
         a._end_task() if a._task else None
     finally:
         (gui_matrix.MatrixCompareWorker, gui_matrix.MatrixBatchExportWorker,
-         gui_matrix.MatrixTsnConsolidateWorker, gui_api.clear_auth,
+         gui_matrix.MatrixTsnConsolidateWorker, gui_settings_api.clear_auth,
          settings.get_batch_dest, settings.CONFIG_FILE, paths.TSN_LIBRARY_ROOT) = saved
         settings._cache = settings._cache_mtime = None
         shutil.rmtree(dest, ignore_errors=True)

@@ -356,6 +356,11 @@ def _read_sidecar(path, consolidated, source="sidecar"):
         meta = _read_strict_json(path)
     except ValueError as e:
         return _untrusted_outcome(source, f"outcome metadata is unusable: {e}")
+    return _validated_sidecar(meta, consolidated, source)
+
+
+def _validated_sidecar(meta, consolidated, source):
+    """Validate the exact JSON object from which any producer extras are read."""
     if meta is _ABSENT:
         return _ABSENT
 
@@ -383,9 +388,22 @@ def _read_sidecar(path, consolidated, source="sidecar"):
         return _untrusted_outcome(source, "outcome metadata has an invalid built_at_mtime")
 
     cur_m = _safe_mtime(consolidated)
-    if (cur_m is None or not math.isfinite(float(cur_m))
-            or abs(built_at_float - cur_m) > _MTIME_TOL_S):
-        return _STALE                        # rebuilt / demonstrably stale -> ignore
+    if cur_m is None or not math.isfinite(float(cur_m)):
+        return _STALE
+    if abs(built_at_float - cur_m) > _MTIME_TOL_S:
+        # The TSN comparison capture must retain the producer's completion
+        # and source claims when an exact canonical library was copied. Only
+        # the TSN reader can certify this exception, never a user-picked file
+        # or a pending sentinel. Other producers remain timestamp-bound.
+        if source != "sidecar" or not meta.get("tsn_artifact_identity_token"):
+            return _STALE
+        try:
+            import tsn_library
+            if not tsn_library.copied_outcome_current(consolidated, meta):
+                return _STALE
+        except (ImportError, OSError, ValueError, RecursionError) as e:
+            log.info("TSN copy cannot be certified for %s: %s", consolidated, e)
+            return _STALE
 
     marker = meta.get("untrusted", False)
     if not isinstance(marker, bool):
@@ -654,6 +672,80 @@ def read_extra(consolidated, key, default=None):
                  Path(consolidated).name, key, type(e).__name__, e)
         return default
     return data.get(key, default) if isinstance(data, dict) else default
+
+
+def _counts_binding(path, key, generation, data):
+    """Bind one Three Days or Three-way publication to its values workbook."""
+    member = _bound_file_digest(path)
+    if member is None:
+        return None
+    raw = _canonical_json_bytes((key, generation, member["sha256"], data))
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_bound_counts(path, key, counts_type, generation=None):
+    """The counts and completion must come from one committed sidecar.
+
+    A comparison needs a complete publication even when it reports partial
+    inputs. A temporary record, a pre-binding sidecar or a different build's
+    cache cannot certify it. Direct reads omit the cache generation.
+    """
+    final, sentinel = _read_meta_pair(path)
+    try:
+        meta = _read_strict_json(final)
+        record = _validated_sidecar(meta, path, "sidecar")
+        if not isinstance(record, ConsolidationOutcome) or not record.trusted:
+            return None
+        current = meta.get("counts_generation")
+        if (not isinstance(current, str) or not current
+                or (generation is not None and generation != current)):
+            return None
+        data = meta.get(key)
+        counts = counts_type.from_dict(data)
+        if counts is None or counts.completion != record.completion:
+            return None
+        binding = _counts_binding(path, key, current, data)
+        if not binding or binding != meta.get("counts_binding"):
+            return None
+        return counts if _read_strict_json(sentinel) is _ABSENT else None
+    except (ValueError, RecursionError) as e:
+        log.info("Cannot verify %s counts for %s (%s: %s)", key, path, type(e).__name__, e)
+        return None
+
+
+def publish_bound_counts(path, result, key, counts, commit_guard=None):
+    """Require read-back of this exact publication before a matrix can cache it.
+
+    Ordinary complete consolidations can survive a missing sidecar. These two
+    comparisons cannot. A fresh generation also catches a failed write over an
+    earlier, identical workbook within the file timestamp tolerance.
+    """
+    generation = secrets.token_hex(16)
+    data = counts.to_dict()
+    binding = _counts_binding(path, key, generation, data)
+    extra = {key: data, "counts_generation": generation, "counts_binding": binding}
+    if (not binding or not write_outcome(path, result, extra=extra, commit_guard=commit_guard)
+            or read_bound_counts(path, key, type(counts), generation) != counts):
+        log.warning("Could not verify publication of %s counts for %s", key, path)
+        return False
+    result.producer_extra = extra
+    result.sidecar_published = True
+    return True
+
+
+def cached_counts_generation(rec, built_mtime):
+    """Which publication the matrix's input fingerprint describes, if known."""
+    if not isinstance(rec, dict) or built_mtime is None:
+        return None
+    recorded = rec.get("built_at_mtime")
+    fingerprint = rec.get("input_fingerprint")
+    generation = rec.get("counts_generation")
+    if (type(recorded) in (int, float)
+            and built_mtime - _MTIME_TOL_S < recorded < built_mtime + _MTIME_TOL_S
+            and isinstance(fingerprint, str) and fingerprint
+            and isinstance(generation, str) and generation):
+        return generation
+    return None
 
 
 def _is_nonnegative_int(value):

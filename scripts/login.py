@@ -24,7 +24,7 @@ except ImportError:
 
 from common import (
     AUTH, BROWSER_CHANNELS, CHANNEL_LABELS, LOGIN_BROWSER_ARGS,
-    BrowserNotFoundError, get_url, is_logged_in,
+    AuthError, BrowserNotFoundError, get_url, is_logged_in,
     capture_edge_login_state_from_profiles, capture_edge_login_state_over_cdp,
     capture_storage_state_if_logged_in, get_preferred_channel,
     launch_edge_login_context, new_login_context, save_auth_state,
@@ -64,7 +64,7 @@ def main():
 
     try:
         _run_login()
-    except BrowserNotFoundError as e:
+    except (AuthError, BrowserNotFoundError) as e:
         print()
         print("=" * 64)
         print(f"PROBLEM: {e}")

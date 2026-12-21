@@ -26,7 +26,13 @@ no installer, no Python needed on the target), with a `.bat` console flow retain
 for development and fallback that runs the same core engine.
 
 One TSMIS page serves every combination of **data source** (SSOR / ARS) and
-**environment** (prod / test / dev); defaults are SSOR + Prod.
+**environment** (prod / test / dev). The desktop restores `export_site` from
+`config.json`. SSOR + Prod is the first-run choice. Explicit `TSMIS_SRC`
+and `TSMIS_ENV` overrides still win at startup. Batch and matrix steps,
+baseline choices and the main/development address preset remain independent.
+The [comparison coverage map](comparison-coverage.md) is checked against
+the actual registries. See [sign-in](auth-and-signin.md) for background access
+checks and [work-PC validation](work-pc-validation.md) for the v0.58.3 run.
 
 > **This file is the router.** It holds the project snapshot, the report table, and
 > the **non-negotiable conventions**. All the deep knowledge — architecture, auth,
@@ -234,15 +240,14 @@ newest day, changed on the middle day and kept, changed and back, changed both
 times. It loads each day through the vs Baseline matrix's own adapter, so every pair
 of days reads exactly as its two-day comparison does).
 
-**Visual evidence** (HD, ID, HL, HSL, RD vs-TSN + the self checks): sampled diffs
-render as highlighted snippets from both sources — parse-back-verified, ditto-aware
-for HL, context-field-aware for HSL, dual-row-aware for RD — as an
-`… (evidence).xlsx` + image folder beside the comparison. One shared toggle+count on
-the matrix pages (per-report readiness spelled out; camera badges; a per-cell camera
-regenerates a BUILT comparison's evidence, freshness-gated). TSN prints live in
-`tsn_library/<report>/pdf/` (HD/ID/RD) or ARE the library's own `raw/` district
-prints (HL/HSL — no duplicate drop). See
-[docs/comparison-engine.md](comparison-engine.md) §13.
+**Visual evidence.** Five PDF editions have images against TSN, between
+environments and across days. They are Highway Detail, Intersection Detail,
+Highway Log, Highway Sequence Listing and Ramp Detail. Clean Road Highway PDF
+also supports the latter two comparisons. PDF vs Excel and Excel-source rows
+have no images. Images appear alongside an `… (evidence).xlsx` workbook.
+TSN prints live in `tsn_library/<report>/pdf/` for HD, ID and RD. HL and HSL
+reuse their raw district prints. See [comparison-engine.md](comparison-engine.md)
+§13 and the [coverage table](comparison-coverage.md).
 
 **The evidence truth layer** (shipped with the comparison-perfection completion):
 `published_comparison.py` decodes and authenticates the committed values workbook's
@@ -274,16 +279,15 @@ keying, 57,072 → 57,518 paired on the bound 7.9 pair, PDF-vs-TSN untouched). T
 [COMPLETION-PLAN](planning/comparison-perfection/COMPLETION-PLAN.md) + finding
 ledger are the PROJECT RECORD of why each comparison behaves as it does (start at
 [README.md](planning/comparison-perfection/README.md)).
-**Owed, and only the owner can do it: the work-PC acceptance run — now targeting
-the current v0.45.2 release** (the dev box cannot reach the TSMIS intranet; releases
-since v0.32.0 have been offline-verified only — the current checklist lives in
-[docs/roadmap.md](roadmap.md) B1): comparison + evidence output
-intentionally differ from v0.26.2/v0.27.x (re-run both sides, never reconcile old
-against new), TSN libraries rebuild once, PDF-sourced workbooks re-consolidate once,
-plus the v0.30–v0.32 items in
-[the backlog plan §4](planning/v0.30-owner-backlog-plan.md) (Edge Retry, the
-PDF-vs-Excel matrix, fast-mode dual-format, the mixed-name resume, an Excel-row
-evidence run).
+The **v0.58.3 field run** remains open. This development PC cannot reach
+the TSMIS intranet. Use the [current checklist](work-pc-validation.md) and
+[roadmap B1](roadmap.md). Compare outputs and evidence from the same release.
+Refresh stale TSN inputs and rebuild comparison cells when prompted. Prioritize
+ARS / Prod persistence, interactive and automatic sign-in, a paired export,
+a cancelled batch, PDF vs Excel, a Three-way cell and a supported PDF
+evidence run.
+
+
 
 → Per-report behavior + the "add a report/consolidator/comparison" recipes:
 [docs/reports.md](reports.md). Highway Log columns / PDF parsing / comparisons:

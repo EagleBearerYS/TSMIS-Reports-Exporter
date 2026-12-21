@@ -183,7 +183,7 @@ APP_MODULES = [
     "visual_evidence", "evidence_highway_detail", "evidence_intersection_detail",
     "evidence_highway_log", "evidence_highway_sequence", "evidence_ramp_detail",
     "evidence_ramp_summary", "evidence_clean_highway",
-    "gui_main", "gui_api", "gui_worker", "gui_win32", "gui_endpoint", "gui_matrix",
+    "gui_main", "gui_api", "gui_page_server", "gui_worker", "gui_win32", "gui_endpoint", "gui_matrix",
     # Matrix-tab modules (imported dynamically by gui_api/gui_worker) + the TSN
     # report library they read -- previously MISSING from this list (F6). They are
     # collected today via a transitive static import, but the "list every flat

@@ -20,14 +20,17 @@ missing or broken config.json silently means "defaults" (with a log line),
 unknown keys survive round-trips, and writes go through a temp file so a
 crash mid-write can't leave half a JSON file.
 """
+from functools import wraps
 import json
+import threading
 from pathlib import Path
 import logging
 import os
+import secrets
 import tempfile
 from urllib.parse import parse_qs, urlsplit
 
-from paths import CONFIG_FILE, OUTPUT_ROOT, qualify_day_source
+from paths import CONFIG_FILE, OUTPUT_ROOT, probe_writable, qualify_day_source
 
 log = logging.getLogger("tsmis.settings")
 
@@ -60,51 +63,69 @@ _RANGES = {
 }
 
 _cache = None          # parsed file content
-_cache_mtime = None    # CONFIG_FILE mtime the cache was read at
+_cache_mtime = None    # path, file identity, mtime and size at last good read
 
 
-def _read_file():
-    """The raw dict from config.json ({} when missing/broken), cached by
-    mtime so repeated get() calls don't re-read an unchanged file but a
-    change from another process (GUI vs console) is still picked up."""
+# Bridge methods run on separate threads. Atomic replacement alone cannot
+# stop concurrent read-modify-write cycles from losing unrelated preferences.
+_config_lock = threading.RLock()
+
+
+def _serialized(fn):
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with _config_lock:
+            return fn(*args, **kwargs)
+    return locked
+
+
+@_serialized
+def _read_file(*, for_update=False):
+    """Cache successful reads. Never write defaults over an unreadable file."""
     global _cache, _cache_mtime
     try:
-        mtime = os.path.getmtime(CONFIG_FILE)
-    except OSError:
-        _cache, _cache_mtime = {}, None
-        return _cache
-    if _cache is not None and mtime == _cache_mtime:
-        return _cache
-    try:
+        info = CONFIG_FILE.stat()
+        revision = (CONFIG_FILE, info.st_ino, info.st_mtime_ns, info.st_size)
+        if not for_update and _cache is not None and revision == _cache_mtime:
+            return _cache
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        _cache = data if isinstance(data, dict) else {}
-    except json.JSONDecodeError as e:
-        # Corrupt CONTENT: don't silently fall back to defaults and then let the
-        # next write overwrite (and lose) the user's site_urls / overrides. Move
-        # the bad file aside first so it can be recovered, and log it loudly.
-        log.warning("settings: %s is corrupt (%s); preserving it as a backup and "
-                    "falling back to defaults", CONFIG_FILE, e)
-        _backup_corrupt_config()
-        _cache = {}
-    except OSError as e:                 # transient read error: keep the file
-        log.warning("settings: could not read %s (%s: %s); using defaults",
-                    CONFIG_FILE, type(e).__name__, e)
-        _cache = {}
-    _cache_mtime = mtime
+        if not isinstance(data, dict):
+            raise ValueError("expected a settings object")
+    except FileNotFoundError:  # silent-ok: new installations have no config yet
+        _cache, _cache_mtime = None, None
+        return {}
+    except (ValueError, RecursionError) as exc:
+        log.warning("settings: unreadable content in %s (%s)", CONFIG_FILE, type(exc).__name__)
+        _cache, _cache_mtime = None, None
+        try:
+            _backup_corrupt_config()
+        except OSError as error:
+            log.warning("settings: unable to preserve corrupt settings (%s)", type(error).__name__)
+            if for_update:
+                raise
+        return {}
+    except OSError as exc:
+        # An antivirus scan or transient file lock can block one read. A
+        # settings change must retry from disk, even at an unchanged mtime.
+        log.warning("settings: could not read %s (%s)", CONFIG_FILE, type(exc).__name__)
+        if for_update:
+            raise
+        if _cache_mtime and _cache_mtime[0] == CONFIG_FILE:
+            return _cache or {}
+        return {}
+    _cache, _cache_mtime = data, revision
     return _cache
 
 
 def _backup_corrupt_config():
-    """Move a corrupt config.json aside to config.json.corrupt (recoverable),
-    so a fresh write doesn't silently destroy the user's saved overrides."""
-    bad = CONFIG_FILE.parent / (CONFIG_FILE.name + ".corrupt")
-    try:
-        os.replace(CONFIG_FILE, bad)
-        log.warning("settings: corrupt config moved to %s for recovery", bad)
-    except OSError as e:
-        log.warning("settings: could not back up corrupt config (%s: %s)",
-                    type(e).__name__, e)
+    """Preserve bad content before allowing any fresh settings write."""
+    bad = CONFIG_FILE.with_name(CONFIG_FILE.name + ".corrupt")
+    if bad.exists():
+        # An earlier recovery copy may still be needed.
+        bad = bad.with_name(bad.name + "." + secrets.token_hex(6))
+    os.replace(CONFIG_FILE, bad)
+    log.warning("settings: corrupt config moved to %s for recovery", bad)
 
 
 def _atomic_write(data):
@@ -133,7 +154,7 @@ def _clamp(key, value):
     lo, hi = _RANGES[key]
     try:
         v = int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return max(lo, min(v, hi))
 
@@ -180,12 +201,13 @@ def support_bundle_settings():
     return {k: get(k) for k in _SUPPORT_BUNDLE_KEYS}
 
 
+@_serialized
 def update(changes):
     """Validate + persist `changes` (a dict of known keys), returning the new
     effective settings. Unknown keys are ignored with a log line; numeric
     values are clamped into range. The write goes through `_atomic_write`
     (temp file + os.replace) so a crash can't truncate the config."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     for key, value in (changes or {}).items():
         if key not in DEFAULTS:
             log.info("settings: ignoring unknown key %r", key)
@@ -203,6 +225,20 @@ def update(changes):
     _atomic_write(data)
     log.info("settings: saved %s -> %s", dict(changes or {}), CONFIG_FILE)
     return all_settings()
+
+
+def get_site_selection():
+    """Last explicit GUI choice. Batch steps and the console never write it."""
+    pair = _read_file().get("export_site")
+    return tuple(pair) if isinstance(pair, list) and len(pair) == 2 else (None, None)
+
+
+@_serialized
+def set_site_selection(source, environment):
+    """Store the validated header pair as one preference, separate from URLs."""
+    data = dict(_read_file(for_update=True))
+    data["export_site"] = [source, environment]
+    _atomic_write(data)
 
 
 # ---- per-site URL overrides -------------------------------------------------
@@ -233,16 +269,23 @@ def _override_problem(url, src, env):
     ?env=/?src= params."""
     try:
         parts = urlsplit(url)
+        # A malformed port is only detected when it is read.
+        parts.port
     except (TypeError, ValueError):
         return "That doesn't look like a usable web address."
-    if not parts.netloc:
+    if (not parts.netloc or "\\" in url or any(c.isspace() or ord(c) < 32 for c in url)
+            or "%" in parts.netloc or parts.netloc.endswith(":")):
         return "That doesn't look like a usable web address."
+    if parts.username is not None or parts.password is not None or parts.fragment:
+        return "Use the report page address without credentials or a sign-in fragment."
     if parts.scheme != "https":
         return "The address must start with https://."
     if not _host_is_ca_gov(parts.hostname):
         return ("The address must be a California state site "
                 "(a .ca.gov web address).")
-    q = parse_qs(parts.query)
+    q = parse_qs(parts.query, keep_blank_values=True)
+    if any(len(q.get(name, ())) > 1 for name in ("src", "env")):
+        return "Include each source and environment only once in the address."
     got_env = (q.get("env") or [""])[0].lower()
     got_src = (q.get("src") or [""])[0].lower()
     if got_env != env or got_src != src:
@@ -282,26 +325,32 @@ def all_site_urls():
 
 
 def set_site_url(src, env, url):
-    """Save (or, with an empty url, clear) one site's URL override.
-    Raises ValueError with a user-safe message for an unusable URL."""
-    key = f"{src}-{env}"
-    url = (url or "").strip()
-    if url:
-        problem = _override_problem(url, src, env)
-        if problem:
-            raise ValueError(problem)
-    data = dict(_read_file())
-    urls = dict(data.get("site_urls") or {})
-    if url:
-        urls[key] = url
-    else:
-        urls.pop(key, None)
+    """Save one address, or clear it with a blank value."""
+    return set_site_urls({(src, env): url})
+
+
+@_serialized
+def set_site_urls(changes):
+    """Validate and write a whole preset together. A failure keeps all old URLs."""
+    data = dict(_read_file(for_update=True))
+    stored = data.get("site_urls")
+    urls = dict(stored) if isinstance(stored, dict) else {}
+    for (src, env), value in changes.items():
+        key = f"{src}-{env}"
+        url = (value or "").strip()
+        if url:
+            problem = _override_problem(url, src, env)
+            if problem:
+                raise ValueError(problem)
+            urls[key] = url
+        else:
+            urls.pop(key, None)
     if urls:
         data["site_urls"] = urls
     else:
         data.pop("site_urls", None)
     _atomic_write(data)
-    log.info("settings: site url %s %s", key, "set" if url else "reset to default")
+    log.info("settings: updated %d site address(es)", len(changes))
     return all_site_urls()
 
 
@@ -322,6 +371,7 @@ def get_batch_dest():
     return default_batch_dest()
 
 
+@_serialized
 def set_batch_dest(path):
     """Save (or, with an empty path, reset to default) the Export-Everything
     destination. Returns the new effective destination.
@@ -344,14 +394,12 @@ def set_batch_dest(path):
         if not p.is_dir():
             raise ValueError("That folder doesn't exist — create it first, then "
                              "pick it again.")
-        probe = p / ".tsmis_write_test"
         try:
-            probe.write_text("", encoding="ascii")
-            probe.unlink()
+            probe_writable(p)
         except OSError:
             raise ValueError("That folder isn't writable — pick one you can "
                              "save files into.")
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     if path:
         data["batch_dest"] = path
     else:
@@ -378,11 +426,12 @@ def get_matrix_baseline():
     return _DEFAULT_MATRIX_BASELINE
 
 
+@_serialized
 def set_matrix_baseline(key):
     """Save (or, with an empty key, reset to default) the matrix baseline.
     Returns the new effective baseline."""
     key = (key or "").strip()
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     if key:
         data["matrix_baseline"] = key
     else:
@@ -406,11 +455,12 @@ def get_export_browser():
     return raw if raw in ("chrome", "chromium") else ""
 
 
+@_serialized
 def set_export_browser(channel):
     """Pin the export browser to 'chrome'/'chromium', or clear it (any other
     value, including 'msedge' or '', means auto). Returns the new effective
     value."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     if channel in ("chrome", "chromium"):
         data["export_browser"] = channel
     else:
@@ -450,10 +500,11 @@ def get_matrix_row_modes():
     return {}
 
 
+@_serialized
 def set_matrix_row_mode(row_key, mode_id):
     """Set one row's comparison mode. 'env' (the default) clears the entry.
     Returns the new {row_key: mode_id} map."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     modes = dict(get_matrix_row_modes())
     mode_id = (mode_id or "").strip()
     if mode_id and mode_id != "env":
@@ -500,9 +551,10 @@ def _get_order(name):
     return out
 
 
+@_serialized
 def _set_order(name, keys):
     """Persist an order list (de-duplicated, order preserved). Empty -> cleared."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     seen, clean = set(), []
     for k in (keys or []):
         if isinstance(k, str) and k not in seen:
@@ -589,6 +641,7 @@ def get_matrix_tsn_files():
     return out
 
 
+@_serialized
 def set_matrix_tsn_selections(selections):
     """Atomically replace the explicit TSN-selection map (migration/internal API)."""
     cleaned = {}
@@ -597,7 +650,7 @@ def set_matrix_tsn_selections(selections):
             selection = _clean_tsn_selection(value)
             if isinstance(key, str) and key.strip() and selection is not None:
                 cleaned[key.strip()] = selection
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     if cleaned:
         data["matrix_tsn_files"] = cleaned
     else:
@@ -606,6 +659,7 @@ def set_matrix_tsn_selections(selections):
     return get_matrix_tsn_selections()
 
 
+@_serialized
 def set_matrix_tsn_selection(subdir, selection):
     """Set/clear one versioned selection record without disturbing other reports."""
     files = dict(get_matrix_tsn_selections())
@@ -643,10 +697,11 @@ def _get_flag(key):
     return bool(_read_file().get(key, False))
 
 
+@_serialized
 def _set_flag(key, on):
     """Persist a boolean toggle (cleared when off — T1: the shape every toggle
     pair hand-rolled). Returns the new effective value."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     if on:
         data[key] = True
     else:
@@ -664,10 +719,11 @@ def _get_str_list(key):
     return []
 
 
+@_serialized
 def _set_str_list(key, keys):
     """Persist a de-duplicated, sorted string list (empty -> cleared — T1: the
     shape every hidden-keys pair hand-rolled). Returns the new effective list."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     keys = [k for k in (keys or []) if isinstance(k, str)]
     if keys:
         data[key] = sorted(set(keys))
@@ -749,11 +805,12 @@ def get_evidence_examples():
         return 2
 
 
+@_serialized
 def set_evidence_examples(n):
     """Persist the per-column example count (engine-clamped; default clears)."""
     import visual_evidence                    # lazy: only on a settings change
     n = visual_evidence.clamp_examples(n)
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     if n == visual_evidence.DEFAULT_EXAMPLES:
         data.pop("evidence_examples", None)
     else:
@@ -771,10 +828,11 @@ def get_evidence_layout():
     return raw if raw in ("pair", "stacked", "both") else "pair"
 
 
+@_serialized
 def set_evidence_layout(layout):
     """Persist the evidence image layout ('pair'/'stacked'/'both'); the default
     'pair' clears the key. Returns the new effective value."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     if layout in ("stacked", "both"):
         data["evidence_layout"] = layout
     else:
@@ -822,9 +880,10 @@ def get_day_matrix_source():
     return qualify_day_source(raw, _DEFAULT_DAY_MATRIX_SOURCE)
 
 
+@_serialized
 def set_day_matrix_source(key):
     """Save (or, empty, reset) the by-day matrix source. Returns the new value."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     key = (key or "").strip()
     if key:
         data["day_matrix_source"] = key
@@ -843,9 +902,10 @@ def get_day_matrix_days():
     return []
 
 
+@_serialized
 def set_day_matrix_days(days):
     """Persist the ordered day-column list. Empty -> cleared. Returns the new list."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     days = [d for d in (days or []) if isinstance(d, str) and d]
     if days:
         data["day_matrix_days"] = days
@@ -883,9 +943,10 @@ def get_pve_matrix_source():
     return qualify_day_source(raw, _DEFAULT_PVE_MATRIX_SOURCE)
 
 
+@_serialized
 def set_pve_matrix_source(key):
     """Save (or, empty, reset) the PDF-vs-Excel matrix source. Returns the new value."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     key = (key or "").strip()
     if key:
         data["pve_matrix_source"] = key
@@ -904,9 +965,10 @@ def get_pve_matrix_days():
     return []
 
 
+@_serialized
 def set_pve_matrix_days(days):
     """Persist the ordered PDF-vs-Excel day-column list. Empty -> cleared."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     days = [d for d in (days or []) if isinstance(d, str) and d]
     if days:
         data["pve_matrix_days"] = days
@@ -977,9 +1039,10 @@ def get_arcgis_matrix_source():
     return qualify_day_source(raw, _DEFAULT_ARCGIS_MATRIX_SOURCE)
 
 
+@_serialized
 def set_arcgis_matrix_source(key):
     """Save (or, empty, reset) the Reports-vs-ArcGIS matrix source."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     key = (key or "").strip()
     if key:
         data["arcgis_matrix_source"] = key
@@ -998,9 +1061,10 @@ def get_arcgis_matrix_days():
     return []
 
 
+@_serialized
 def set_arcgis_matrix_days(days):
     """Persist the ordered Reports-vs-ArcGIS day-column list. Empty -> cleared."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     days = [d for d in (days or []) if isinstance(d, str) and d]
     if days:
         data["arcgis_matrix_days"] = days
@@ -1065,9 +1129,10 @@ def get_three_way_matrix_source():
     return qualify_day_source(raw, _DEFAULT_THREE_WAY_MATRIX_SOURCE)
 
 
+@_serialized
 def set_three_way_matrix_source(key):
     """Save (or, empty, reset) the three-way matrix source."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     key = (key or "").strip()
     if key:
         data["three_way_matrix_source"] = key
@@ -1086,9 +1151,10 @@ def get_three_way_matrix_days():
     return []
 
 
+@_serialized
 def set_three_way_matrix_days(days):
     """Persist the ordered three-way day-column list. Empty -> cleared."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     days = [d for d in (days or []) if isinstance(d, str) and d]
     if days:
         data["three_way_matrix_days"] = days
@@ -1132,9 +1198,10 @@ def get_three_day_matrix_source():
     return qualify_day_source(raw, _DEFAULT_THREE_DAY_MATRIX_SOURCE)
 
 
+@_serialized
 def set_three_day_matrix_source(key):
     """Save (or, empty, reset) the Three Days matrix source."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     key = (key or "").strip()
     if key:
         data["three_day_matrix_source"] = key
@@ -1191,8 +1258,9 @@ def get_arcgis_python():
     return raw.strip() if isinstance(raw, str) else ""
 
 
+@_serialized
 def set_arcgis_python(path):
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     path = (path or "").strip()
     if path:
         data["arcgis_python"] = path
@@ -1221,9 +1289,10 @@ def get_baseline_matrix_source():
     return qualify_day_source(raw, _DEFAULT_BASELINE_MATRIX_SOURCE)
 
 
+@_serialized
 def set_baseline_matrix_source(key):
     """Save (or, empty, reset) the vs-Baseline matrix source. Returns the new value."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     key = (key or "").strip()
     if key:
         data["baseline_matrix_source"] = key
@@ -1242,9 +1311,10 @@ def get_baseline_matrix_days():
     return []
 
 
+@_serialized
 def set_baseline_matrix_days(days):
     """Persist the ordered day-column list. Empty -> cleared. Returns the new list."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     days = [d for d in (days or []) if isinstance(d, str) and d]
     if days:
         data["baseline_matrix_days"] = days
@@ -1261,9 +1331,10 @@ def get_baseline_matrix_baseline():
     return raw.strip() if isinstance(raw, str) else ""
 
 
+@_serialized
 def set_baseline_matrix_baseline(key):
     """Persist (or, empty, clear) the vs-Baseline matrix baseline id."""
-    data = dict(_read_file())
+    data = dict(_read_file(for_update=True))
     key = (key or "").strip()
     if key:
         data["baseline_matrix_baseline"] = key
@@ -1314,6 +1385,7 @@ def set_baseline_matrix_lite(on):
     return _set_flag("baseline_matrix_lite", on)
 
 
+@_serialized
 def reset():
     """Delete the settings file (back to all defaults). Returns True if a
     file was removed."""

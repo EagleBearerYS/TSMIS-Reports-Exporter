@@ -19,6 +19,7 @@ import sys
 import threading
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
@@ -177,6 +178,7 @@ def _run_batch_worker(manifest):
     q, marked = _Q(), []
     w = gw.BatchWorker(manifest, q, threading.Event(), threading.Event(),
                        threading.Event())
+    w._proof = lambda *_a: "verified"
     import gui_worker_export as gwx
     saved = (gwx.set_site, gwx.get_site, gw.batch_manifest.mark_done,
              gw.batch_manifest.is_complete, gw.ExportWorker._run_specs)
@@ -188,12 +190,15 @@ def _run_batch_worker(manifest):
     def rs(_self, _e, results):
         # one COMPLETE+PROMOTED result per resolved spec (a successful env)
         for s in w._specs():
-            results.append((s, types.SimpleNamespace(
+            result = types.SimpleNamespace(
                 saved=5, exists=[], empty=[], user_skipped=[], failed=[],
-                completion=gw.outcome.COMPLETE, artifact=gw.outcome.PROMOTED)))
+                completion=gw.outcome.COMPLETE, artifact=gw.outcome.PROMOTED)
+            results.append((s, result))
+            _self._batch_checkpoint([s], result, (1, 2))
     gw.ExportWorker._run_specs = rs
     try:
-        w.run()
+        with patch.object(gw.batch_manifest, "save"):
+            w.run()
     finally:
         (gwx.set_site, gwx.get_site, gw.batch_manifest.mark_done,
          gw.batch_manifest.is_complete, gw.ExportWorker._run_specs) = saved
@@ -205,7 +210,7 @@ def test_resume_resolution():
     import gui_worker as gw
     m = {"version": 2, "reports": ["ramp_summary", "highway_log"],
          "steps": [{"src": "ssor", "env": "prod", "status": "pending"}],
-         "fast": False, "workers": 1, "auto_consolidate": False, "dest": None}
+         "fast": False, "workers": 1, "auto_consolidate": False, "dest": str(ROOT)}
     w = gw.BatchWorker(m, _Q(), threading.Event(), threading.Event(),
                        threading.Event())
     check("_specs resolves the saved keys to the right specs",
@@ -230,7 +235,7 @@ def test_invalid_or_empty_aborts_single_terminal():
     def run(reports_list):
         m = {"version": 2, "reports": reports_list,
              "steps": [{"src": "ssor", "env": "prod", "status": "pending"}],
-             "fast": False, "workers": 1, "auto_consolidate": False, "dest": None}
+             "fast": False, "workers": 1, "auto_consolidate": False, "dest": str(ROOT)}
         return _run_batch_worker(m)
 
     # (a) the Codex false-complete repro: a PARTIALLY-resolvable set must NOT run a

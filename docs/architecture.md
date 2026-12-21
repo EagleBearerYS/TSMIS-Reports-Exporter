@@ -26,13 +26,32 @@ exceptions — never `print`/`input`/`sys.exit`. User-facing strings from the co
 must be **UI-neutral**: no `.bat` names, no "this window" / "menu option N" — that
 guidance lives in the driver.
 
-The `gui_main.main()` entry first branches into self-update **swap mode**
-(`updater.SWAP_FLAG` in `sys.argv`) *before* logging/paths/CLR setup, then calls
-`setup_logging(enable_faulthandler=False)`, strips Mark-of-the-Web from bundled
-.NET assemblies (`_unblock_dotnet_assemblies`), runs `updater.cleanup_leftovers()`,
-imports `gui_api`, and calls `gui_api.run()`. Details of swap mode / MOTW are owned
-by [build-and-release.md](build-and-release.md); pywebview traps and the
-threading/queue model are owned by [gui.md](gui.md).
+### Windows launch
+
+1. `gui_main.py` calls `multiprocessing.freeze_support()` first so child processes
+   can run comparison and build jobs. `main()` dispatches the update swap helper
+   before logging or CLR startup. `--self-test` and `--collect-evidence` prepare
+   their own diagnostics and skip interactive startup.
+2. An interactive launch claims a Windows named mutex keyed by a SHA-256 digest
+   of the resolved, case-normalized `DATA_ROOT`. A second launch for the same
+   folder on this PC directs the user to the existing window and exits before
+   logging, update cleanup or output organization. Different data roots can run
+   side by side. Windows releases the handle even if the process crashes.
+3. The first window sets up logging with `enable_faulthandler=False`, removes
+   Mark-of-the-Web from the bundled .NET assemblies, cleans up the last update,
+   organizes legacy output state and calls `gui_api.run()`.
+4. The window and the hidden self-test use pywebview's `server=` hook.
+   `gui_page_server.PageServer` owns the listening socket before WebView2 gets
+   a URL. It binds exclusively to `127.0.0.1`, preferring port `42001` for the
+   persistent window. If busy, it requests an OS-assigned port. A complete
+   bind failure shows a local connection diagnostic. Only this listener has
+   the enlarged queue for concurrent stylesheet and script requests. The
+   WebView2 bridge uses native messages.
+
+`build/check_gui_launch.py` covers the process and mode boundaries.
+`build/check_page_server_backlog.py` checks collisions, blocked loopback and
+concurrent requests. See [build-and-release.md](build-and-release.md) for the
+updater and [gui.md](gui.md) for window events and the JS bridge.
 
 ### The Events seam (`scripts/events.py`)
 
@@ -286,18 +305,19 @@ cares whether it's a dev script or the packaged exe. Resolved once at import tim
   `scripts/tsmis_auth.json` keep their original locations so existing scripts
   behave exactly as before.
 
-Derived paths: `OUTPUT_ROOT = DATA_ROOT/output`, `INPUT_ROOT = DATA_ROOT/input`
-(user-supplied input — currently TSN district PDFs; TSMIS reports never read from
-here). Two libraries sit beside them, both git-ignored and never written by an
-export run: `TSN_LIBRARY_ROOT = DATA_ROOT/tsn_library` (the report-shaped TSN
-ground truth, stocked by hand — §v0.17.0 below) and `ARCGIS_LAYERS_ROOT =
-DATA_ROOT/arcgis_layers` (`scripts/arcgis_layers.py`, 2026-07-22 — the TSMIS
-ArcGIS layers, which is what every TSMIS report is ultimately made of; ONE `.xlsx`
-per layer named `NN_<Layer Name>.xlsx` beside a `00_INDEX.xlsx` manifest — the
-filename is the identity because Excel truncates sheet names at 31 chars, and the
-INDEX carries each layer's row/field counts + FeatureServer source for audit, plus
-since v0.46.0 each layer's Exported At / Exported By). Stocked by hand until
-v0.46.0; since then the **ArcGIS ▸ Layers** tab refreshes it in-app:
+Read-only installs for a given Windows user share the same fallback data root
+and therefore the same window claim. Keep the data root local and private.
+Distribute the original release ZIP. A used folder may contain active sign-in
+data and a sync service may copy that data to other devices.
+
+Exports use `OUTPUT_ROOT = DATA_ROOT/output`. Two git-ignored libraries sit
+beside it. `TSN_LIBRARY_ROOT = DATA_ROOT/tsn_library` holds user-provided TSN
+reference reports. `ARCGIS_LAYERS_ROOT = DATA_ROOT/arcgis_layers` holds one
+`NN_<Layer Name>.xlsx` workbook per layer and a `00_INDEX.xlsx` manifest.
+`scripts/arcgis_layers.py` identifies each layer by filename because Excel
+limits sheet names to 31 characters. The index records row and field counts,
+the FeatureServer source and the export time and user for each layer.
+Since v0.46.0 the **ArcGIS ▸ Layers** tab refreshes the library in the app.
 `arcgis_pro.py` finds ArcGIS Pro's own `arcgispro-py3` python.exe and runs
 `scripts/arcgis_worker/export_layers.py` in it (ArcPy cannot ship in the bundle,
 so the worker is a plain `.py` data file run as a separate process — the Project
@@ -328,6 +348,13 @@ variant) or the Settings-downloaded `DOWNLOADED_BROWSERS_DIR`, unless one is alr
 set — browser-channel detail is owned by
 [build-and-release.md](build-and-release.md).
 
+`auth_nav.save_auth_state` creates an empty temporary file beside `AUTH`,
+requests owner-only permissions, writes the session and replaces `AUTH`
+atomically. `edge_device._ensure_profile_dir` requests inheritable permissions
+only on a newly created Edge sign-in profile. The shared Windows helper uses
+the running process's user SID. See [it-and-security.md](it-and-security.md)
+for failure handling and what to review before sharing a diagnostic ZIP.
+
 Two output-filename helpers: `stamped_consolidated_filename(filename, day)` (A1 —
 stamps the run folder's `<date> <src>-<env> <host>-site` provenance into a consolidated workbook's name; returns
 unchanged for None / legacy-flat `day`) and `env_tagged_filename(filename, tag)`
@@ -346,6 +373,13 @@ here (and so `settings.py` must never import `common`). Tolerant by design: a
 missing/broken `config.json` silently means "defaults" (a corrupt file is moved
 aside to `config.json.corrupt` first), writes go through a temp file + `os.replace`,
 unknown keys survive round-trips.
+
+The GUI stores the last explicit header choice as `export_site`, a single
+`[source, environment]` pair. `site_target.restore_gui_site()` reads it at startup.
+Valid `TSMIS_SRC` and `TSMIS_ENV` launch overrides take priority for that run.
+Batch steps, matrix work and the console leave the preference alone. The
+setting survives a change of loopback port. The theme uses origin-specific
+WebView2 storage, so a temporary port can show the default theme.
 
 `DEFAULTS` (numeric ones clamped to `_RANGES`): `report_timeout_min` 6,
 `fast_timeout_min` 10, `retry_timeout_min` 15, `county_timeout_s` 60,

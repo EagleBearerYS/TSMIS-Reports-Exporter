@@ -14,15 +14,14 @@ Console-free; the `"tsmis.auth"` logger name is preserved.
 import json
 import logging
 import os
-import re
 import subprocess
 import tempfile
 import time
 from urllib.parse import quote, urlsplit
 
 from paths import AUTH, FAILURES_DIR
-from errors import AuthError, PreflightError, SiteUnreachableError
-from site_target import expected_host, get_site, get_url
+from errors import AccessDeniedError, AuthError, SiteUnreachableError, WrongSiteError
+from site_target import combo_url, expected_host, get_site, get_url
 
 log = logging.getLogger("tsmis.auth")
 
@@ -40,6 +39,87 @@ def clear_auth():
     return False
 
 
+# A failed saved sign-in must not destroy a file that may work on another
+# site. Remember only the failed file revision and target for this process.
+# Saving a new session replaces the file, so it is always tried afresh.
+_rejected_logins = {}
+
+
+def _revision():
+    try:
+        info = AUTH.stat()
+        return (info.st_ino, info.st_mtime_ns, info.st_size)
+    except OSError:  # silent-ok: a missing session file is the ordinary first run
+        return None
+
+
+def _target(site=None):
+    selected = site or get_site()
+    return (*selected, combo_url(*selected))
+
+
+def reject_saved_signin():
+    revision = _revision()
+    if revision is not None:
+        _rejected_logins[_target()] = revision
+
+
+def _usable_cookie(c):
+    """Validate storage-state fields before Playwright consumes the file."""
+    return (isinstance(c, dict)
+            and all(isinstance(c.get(k), str) for k in ("name", "value", "domain", "path"))
+            and bool(c["domain"]) and bool(c["path"])
+            and type(c.get("expires")) in (float, int)
+            and (c["expires"] == -1 or 0 <= c["expires"] < float("inf"))
+            and c.get("sameSite", "None") in ("Strict", "Lax", "None")
+            and all(isinstance(c.get(k, False), bool) for k in ("httpOnly", "secure")))
+
+
+def _usable_origin(origin):
+    if not isinstance(origin, dict) or not isinstance(origin.get("origin"), str):
+        return False
+    storage = origin.get("localStorage")
+    return (bool(origin["origin"]) and isinstance(storage, list)
+            and isinstance(origin.get("indexedDB", []), list)
+            and all(isinstance(item, dict) and isinstance(item.get("name"), str)
+                    and isinstance(item.get("value"), str) for item in storage))
+
+
+def saved_login_status(site=None):
+    """Local eligibility only. Only an actual sign-in can prove live access."""
+    revision = _revision()
+    if revision is None:
+        return "missing"
+    if _rejected_logins and _rejected_logins.get(_target(site)) == revision:
+        return "rejected"
+    try:
+        with open(AUTH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (ValueError, OSError, RecursionError) as exc:
+        log.warning("saved sign-in could not be read (%s)", type(exc).__name__)
+        return "unreadable"
+    return _storage_status(data)
+
+
+def _storage_status(data):
+    """Use the same eligibility test before saving and restoring a capture."""
+    if not isinstance(data, dict):
+        return "unreadable"
+    cookies, origins = data.get("cookies"), data.get("origins")
+    if (not isinstance(cookies, list) or not all(map(_usable_cookie, cookies))
+            or not isinstance(origins, list) or not all(map(_usable_origin, origins))):
+        return "unreadable"
+    # Session cookies have no fixed expiry (-1). An origin can carry its
+    # own state. Never infer expiry from file age or one stale cookie.
+    if not any(o["localStorage"] or o.get("indexedDB") for o in origins):
+        if not cookies:
+            return "unreadable"
+        now = time.time()
+        if all(0 <= c["expires"] <= now for c in cookies):
+            return "expired"
+    return "saved"
+
+
 def require_valid_auth():
     """Raise AuthError if the saved session is missing, corrupt, or not shaped
     like a Playwright storage_state.
@@ -50,18 +130,14 @@ def require_valid_auth():
     traceback in the console flow). Catching it here turns it into a clean
     AuthError the drivers already know how to surface + guide a re-login for.
     """
-    if not AUTH.exists():
-        raise AuthError("No saved session file found.")
-    try:
-        with open(AUTH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
-        raise AuthError(f"Session file is corrupted ({type(e).__name__}).")
-    # Playwright's storage_state is always {"cookies": [...], "origins": [...]}.
-    if (not isinstance(data, dict)
-            or not isinstance(data.get("cookies"), list)
-            or not isinstance(data.get("origins"), list)):
-        raise AuthError("Session file isn't a valid saved login.")
+    status = saved_login_status()
+    if status != "saved":
+        raise AuthError({
+            "missing": "No saved session file found.",
+            "unreadable": "The saved sign-in could not be read.",
+            "expired": "The saved sign-in has expired.",
+            "rejected": "The saved sign-in did not work on this site.",
+        }[status])
 
 
 def has_valid_auth():
@@ -73,79 +149,116 @@ def has_valid_auth():
         return False
 
 
-def _restrict_to_owner(path):
-    """Best-effort: tighten `path`'s NTFS ACL to the current user only — remove
-    inherited ACEs and grant the owner full control — so the plaintext session file
-    isn't readable by other accounts even where the parent folder's ACL is broad.
-    Windows-only, via the built-in ``icacls`` (no admin needed for an owned file, no
-    console window). ANY failure is logged and ignored: the file already lives in the
-    user's own profile, and an ACL hiccup must never block sign-in; a total icacls
-    failure leaves the prior inherited (still user-readable) ACL, so there is no
-    lock-out risk. This is NOT DPAPI — it changes the file's permissions, not its
-    bytes, so storage_state stays portable (copying it to another machine simply
-    re-inherits that machine's default ACL)."""
+def _icacls_for_current_user():
+    """Return the system icacls and process token SID without a name lookup."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.GetSystemDirectoryW.argtypes = [w.LPWSTR, w.UINT]
+    kernel.GetSystemDirectoryW.restype = w.UINT
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    kernel.LocalFree.restype = w.LPVOID
+    advapi.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+    advapi.GetTokenInformation.argtypes = [w.HANDLE, w.DWORD, w.LPVOID, w.DWORD, w.LPDWORD]
+    advapi.ConvertSidToStringSidW.argtypes = [w.LPVOID, ctypes.POINTER(w.LPWSTR)]
+
+    system = ctypes.create_unicode_buffer(w.MAX_PATH)
+    if not 0 < kernel.GetSystemDirectoryW(system, len(system)) < len(system):
+        raise ctypes.WinError(ctypes.get_last_error())
+    token = w.HANDLE()
+    TOKEN_QUERY = 0x0008
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        # TokenUser (1) returns TOKEN_USER, whose first field is the SID pointer.
+        size = w.DWORD()
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        if not size.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        user = ctypes.create_string_buffer(size.value)
+        if not advapi.GetTokenInformation(token, 1, user, len(user), ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid = w.LPWSTR()
+        if not advapi.ConvertSidToStringSidW(w.LPVOID.from_buffer(user), ctypes.byref(sid)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return os.path.join(system.value, "icacls.exe"), sid.value
+        finally:
+            kernel.LocalFree(sid)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _restrict_to_owner(path, *, directory=False):
+    """Best-effort ACL for a newly created sign-in file or Edge profile.
+
+    icacls accepts a numeric SID prefixed by '*'. Use the running account
+    directly, including on Azure AD PCs where a bare username can resolve to
+    the wrong account. Never use an environment variable as the principal.
+    """
     if os.name != "nt":
         return
-    user = os.environ.get("USERNAME", "")
-    # USERNAME is just an env var; accept only a structurally valid Windows account
-    # name (the char class is exactly what Windows forbids in a name) so a tampered /
-    # odd value can't mis-parse the icacls `account:perm` argument — a stray ':' or
-    # '\\' would silently break the grant. On reject we skip + log, leaving the file's
-    # inherited (still owner-readable) ACL rather than issuing a malformed grant.
-    if not re.fullmatch(r'[^"/\\\[\]:;|=,+*?<>]{1,104}', user):
-        log.info("auth: ACL tighten skipped (USERNAME missing or invalid: %r)", user)
-        return
     try:
+        exe, sid = _icacls_for_current_user()
+        access = "(OI)(CI)F" if directory else "F"
         cp = subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10, text=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
-    except (OSError, subprocess.SubprocessError) as e:
-        log.info("auth: ACL tighten skipped (%s: %s)", type(e).__name__, e)
+            [exe, str(path), "/inheritance:r", "/grant:r", f"*{sid}:{access}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=10, text=True, errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
+            check=False)
+    except (OSError, subprocess.SubprocessError, AttributeError, ValueError) as exc:
+        # A process timeout includes the command and SID in its text.
+        log.info("auth: ACL tighten skipped (%s, Windows error %s)",
+                 type(exc).__name__, getattr(exc, "winerror", None))
         return
-    # icacls ran: a NON-ZERO return is a real ACL failure (e.g. access denied), distinct
-    # from an exception — log it (with rc + first output line) so the "one log upload
-    # answers it" contract holds, but DON'T fail the save (the file keeps its prior
-    # inherited, still owner-readable ACL — best-effort, no lock-out).
-    if cp.returncode != 0:
-        first = next((ln for ln in (cp.stdout or "").splitlines() if ln.strip()), "")
-        log.info("auth: ACL tighten reported a non-zero icacls result (rc=%s)%s; "
-                 "kept the prior inherited ACL", cp.returncode,
-                 f": {first.strip()}" if first else "")
+    if cp.returncode:
+        first = next((ln.strip() for ln in (cp.stdout or "").splitlines() if ln.strip()), "")
+        first = first.replace(sid, "<user>")
+        log.info("auth: ACL tighten reported a non-zero icacls result (rc=%s)%s",
+                 cp.returncode, f": {first}" if first else "")
 
 
-def save_auth_state(state):
-    """Write a Playwright storage_state (dict) to the shared auth file ATOMICALLY,
-    then tighten its ACL to the current user.
+def save_auth_state(state, *, should_cancel=None):
+    """Atomically save a Playwright storage_state beside the current session.
 
-    The write is temp file + ``os.replace`` (F9) so an interrupted / failed / locked
-    write never truncates a prior good session; the owner-only ACL is applied to the
-    TEMP file BEFORE the rename, so the cookies never sit at the well-known AUTH path
-    with a broad inherited ACL even briefly.
-
-    AT REST: this is plaintext JSON (the session cookies), protected by NTFS
-    permissions in the user's own app folder, and is git-ignored + never added to
-    the support bundle. Windows DPAPI (CryptProtectData) at-rest ENCRYPTION is the
-    candidate further hardening — deferred because it binds to user+machine and would
-    break storage_state portability (gated on O2); see docs/it-and-security.md."""
+    Try to restrict the empty temporary file before writing any cookies.
+    A failed write or replace preserves the previous session. The file is
+    plaintext JSON and excluded from diagnostics (docs/it-and-security.md).
+    """
+    if _storage_status(state) != "saved":
+        raise AuthError("The browser did not provide a reusable session. Any previous sign-in "
+                        "has been kept. Try automatic Edge sign-in or sign in again.")
     AUTH.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(AUTH.parent), suffix=".tmp")
+    tmp = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=AUTH.parent,
+                                         suffix=".tmp", delete=False) as f:
+            tmp = f.name
+            _restrict_to_owner(tmp)
+            if should_cancel and should_cancel():
+                return False
             json.dump(state, f)
-        _restrict_to_owner(tmp)     # tighten the ACL on the temp BEFORE it becomes
-        os.replace(tmp, AUTH)       # AUTH, so AUTH is owner-only the instant it appears
-    except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:  # silent-ok: cleanup inside a re-raising handler; the raise reports
-            pass
-        raise
+        if should_cancel and should_cancel():
+            return False
+        os.replace(tmp, AUTH)
+        tmp = None
+        _rejected_logins.clear()
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError as exc:
+                log.warning("auth: could not clean up incomplete session file (%s)", exc)
     try:
         log.info("auth: session saved -> %s (%d cookies, %d origins)",
                  AUTH, len(state.get("cookies", [])), len(state.get("origins", [])))
     except Exception:
         log.info("auth: session saved -> %s", AUTH)
+    return True
 
 
 def _auth_file_age_hours():
@@ -220,9 +333,18 @@ def navigate_with_auth(page, *, budget_s=60, should_cancel=None):
     """
     url = get_url()
     log.info("auth: navigate start -> %s", url)
+    # A short advisory probe should not hold the persistent profile waiting
+    # for images or a third-party subresource to finish loading. The normal
+    # sign-in loop below still waits for actual, signed-in application state.
+    short = budget_s < 60 and should_cancel is not None
+    options = {"wait_until": "commit", "timeout": 8000} if short else {}
+    if should_cancel and should_cancel():
+        return
     try:
-        page.goto(url)
+        page.goto(url, **options)
     except Exception as e:
+        if should_cancel and should_cancel():
+            return
         reason = str(e).splitlines()[0] if str(e) else type(e).__name__
         log.warning("auth: could not open %s: %s", url, reason)
         raise SiteUnreachableError(
@@ -244,7 +366,7 @@ def navigate_with_auth(page, *, budget_s=60, should_cancel=None):
     while time.monotonic() < deadline:
         if should_cancel is not None and should_cancel():
             note("cancel requested — stopping sign-in")
-            break
+            return
         try:
             if is_logged_in(page):
                 if _site_params_ok(page) or reloaded_for_params:
@@ -256,7 +378,7 @@ def navigate_with_auth(page, *, budget_s=60, should_cancel=None):
                 # app re-stores our env/src via its own sessionStorage handoff).
                 reloaded_for_params = True
                 note("signed in on wrong site params; reloading with target URL")
-                page.goto(url)
+                page.goto(url, **options)
                 continue
         except Exception as e:
             note(f"signed-in check error: {type(e).__name__}")
@@ -281,7 +403,7 @@ def navigate_with_auth(page, *, budget_s=60, should_cancel=None):
                     if idp_url and state_val:
                         note(f"portal sign-in page; driving SAML authorize "
                              f"(attempt {idp_drives})")
-                        page.goto(f"{idp_url}?oauth_state={quote(state_val, safe='')}")
+                        page.goto(f"{idp_url}?oauth_state={quote(state_val, safe='')}", **options)
                     else:
                         note(f"portal sign-in page; clicking IdP button "
                              f"(attempt {idp_drives})")
@@ -298,11 +420,14 @@ def navigate_with_auth(page, *, budget_s=60, should_cancel=None):
         except Exception:  # silent-ok: a best-effort breadcrumb; the sign-in loop itself reports
             pass
         try:
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(250 if budget_s < 60 and should_cancel else 1000)
         except Exception as e:
             note(f"wait aborted: {type(e).__name__}")
             break
-    page.wait_for_timeout(1000)
+    if should_cancel is not None and should_cancel():
+        return
+    if not short:
+        page.wait_for_timeout(1000)
     signed = is_logged_in(page)
     log.info("auth: navigate done signed_in=%s idp_drives=%d reloaded_for_params=%s "
              "elapsed=%ds url=%s", signed, idp_drives, reloaded_for_params,
@@ -447,7 +572,12 @@ def require_signed_in(page, message):
     diagnostics (signal snapshot + screenshot + HTML) first when it isn't."""
     if is_logged_in(page):
         return
+    signals = auth_state(page).get("signals")
     dump_auth_failure(page, message)
+    if (isinstance(signals, dict)
+            and str(signals.get("accessDenied", "")).startswith("visible")):
+        raise AccessDeniedError("TSMIS denied access to this environment. Check your "
+                             "access with the site administrator.")
     raise AuthError(message)
 
 
@@ -478,7 +608,7 @@ def require_site_params(page):
     got_env, got_src = (list(got) + [None, None])[:2]
     dump_auth_failure(page, "preflight: wrong site env/src after sign-in",
                       stem="preflight_wrong_env")
-    raise PreflightError(
+    raise WrongSiteError(
         f"The site loaded the {got_src}-{got_env} data source / environment, "
         f"but {want_src}-{want_env} was selected, and re-checking the sign-in "
         "didn't switch it. Stopping before export so reports aren't saved under "

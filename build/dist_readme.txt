@@ -19,39 +19,43 @@ HOW TO RUN
   Keep this whole folder together -- the app needs the "_internal" folder next
   to the .exe. Don't move the .exe out on its own.
   Nothing to install; you don't need Python. Windows 10 or 11.
-  * If you received this as a .zip: right-click the zip -> Properties -> tick
-    "Unblock" -> OK, BEFORE extracting it. Extract into a folder you can write
-    to, and keep its path SHORT -- C:\TSMIS is ideal. Windows and Excel limit
+  * Extract the zip into a private, writable folder outside cloud sync.
+    Keep its path SHORT, e.g. C:\TSMIS. Windows and Excel limit
     how long a file's full path can be, and a deep folder (a OneDrive Desktop,
     for example) can make exports and comparisons fail to save or open. The
     app says so in its Activity log at start-up if the path is long.
-  * The first time, Windows may say the publisher is unknown. That is expected
-    -- the app is not code-signed. Choose "More info" -> "Run anyway".
+  * Use a fresh release zip for each person. Never share a used app folder.
+    If Windows warns about the publisher, verify the source with IT and
+    follow your organization's policy before opening the app.
   * The standard download uses the Google Chrome or Microsoft Edge already on
     this PC; the "with-browser" download also brings its own browser.
   * IT or security questions: see "IT-README.txt" in this folder.
 
-FIRST TIME: SIGN IN
-  The status at the top reads "No saved login -- click Log in".
-  1. Click  "Log in".
-  2. A browser window opens. Sign in with your Caltrans account and complete
-     MFA, until the TSMIS report page loads.
-  3. Click  "I've finished logging in"  (the same button) or just close the
-     browser window -- your session is saved either way.
-  The status dot turns green and reads "Session ready". If the saved login
-  later stops working, the app tells you to click "Log in" again. Your
-  password goes into the browser, never into the app; the app keeps only the
-  signed-in session, in its "data" folder.
-  On a Caltrans PC you can also just start an export: the app first tries to
-  sign in by itself with Microsoft Edge and your Windows account, and asks
-  you to log in only if that does not work. When it works, the status reads
-  "Automatic sign-in ready (no saved login needed)". Click the status to see
-  both ways ("Saved login" and "Edge one-click"). Fast mode needs a saved
-  login.
+SIGN IN AND CHECK ACCESS
+  Local comparisons and consolidation work without signing in. You can start
+  an export or comparison while the automatic check runs in the background.
+  Pick the data source and environment first. Click the status at the top for
+  both sign-in methods and the last check for the selected environment.
+
+  * "Saved" means the app has a session to try. "Saved sign-in verified"
+    means TSMIS accepted it. Use "Check saved sign-in" to check it again.
+  * "Edge verified" means Edge can use this PC's work account. You can use
+    "Check Edge sign-in" to try it. Exports try Edge automatically if the
+    saved session is missing, expired or rejected at the first sign-in check.
+    Edge runs one browser. Fast mode requires a usable saved session.
+  * "Offline" means check the network or VPN. "Access denied" means check
+    your permission for this environment. Neither means a password expired.
+
+  To save or renew a session, choose "Sign in" or "Sign in again". Complete
+  sign-in and MFA in the browser. When the report page appears, click
+  "I've signed in" in the app. Some managed PCs only support Edge sign-in.
+  Treat the data folder as private. To remove the saved file, use Settings
+  -> "Forget saved sign-in". This leaves your Edge profile in place.
 
 EXPORT REPORTS
-  Under the title, "Data source" (SSOR / ARS) and "Environment" (Prod / Test /
-  Dev) choose what you export. They start on SSOR and Prod.
+  "Data source" (SSOR / ARS) and "Environment" (Prod / Test / Dev) start on
+  SSOR and Prod in a new copy. The app remembers your last choice, including
+  ARS and Prod, when you reopen it. The site address is a separate setting.
   On the Export tab:
     - Tick ONE OR MORE reports (they run one after another); "All" and "None"
       tick or clear the whole list. Tick both the Excel and the PDF version
@@ -120,13 +124,15 @@ COMPARE
     - vs Baseline Matrix: each day against a baseline, such as an earlier day.
     - PDF vs Excel Matrix: each day's PDF version against its Excel version.
     - Three Days Matrix: the Clean Road reports on three export days at once.
+  Rebuild older Three Days and Three-way cells once to verify saved counts.
 
 EVERYTHING TAB
-  "Refresh & export" exports every ticked report for every ticked
-  environment into ONE folder that is overwritten each time, so it always
-  holds the latest copy (default: output\All Reports (current)). You can
-  pause it and pick it up later, even after closing the app. "Comparison
-  matrix" is a grid of reports by environments, built from that folder.
+  "Refresh & export" runs the selected reports in each selected environment.
+  It replaces only completed reports in output\All Reports (current) or the
+  folder you choose. Unavailable and incomplete reports stay pending, and
+  their previous files stay on disk. "Resume batch" verifies saved reports
+  before skipping them. A new batch asks before replacing unfinished work.
+  "Comparison matrix" shows reports by environment from that folder.
 
 ARCGIS TAB (ONLY IF YOU HAVE ARCGIS PRO)
   Checks reports against the TSMIS map layers: it pulls the layers with
@@ -159,18 +165,17 @@ WHERE THINGS ARE (IN THIS FOLDER)
   output\         exports, consolidated workbooks, comparisons, run reports
   tsn_library\    your TSN files
   arcgis_layers\  the ArcGIS layers (ArcGIS tab only)
-  data\           logs (data\logs), settings, your saved login
+  data\           logs (data\logs), settings, private sign-in files
   _internal\      the program itself -- leave it alone
   The "Output folder" button at the bottom of the window opens "output". If
   this folder is read-only, the app saves under %LOCALAPPDATA%\TSMIS Exporter
   instead (the bottom of the window shows the path) and cannot update itself.
 
 IF SOMETHING GOES WRONG
-  The app does one job at a time: wait for the running one, or cancel it.
+  One foreground job runs at a time. Automatic checks yield to your work.
   * Best: Settings -> Debugging -> "Save support bundle...". It saves one zip
     with the logs, run reports and settings. It includes this PC's name and
-    folder paths, but never your login. Send that zip to the person who gave
-    you this copy.
-  * Or click "Logs" at the bottom of the window and send those files.
+    folder paths. Review it and share only with approved support staff.
+  * Or click "Logs" at the bottom of the window to inspect the log files.
   * Say what you clicked and what happened. For a failed route, Settings ->
     "Failure screenshots" opens pictures of the page when it failed.

@@ -4,7 +4,9 @@ suggested names, run/cancel).
 Composition only — every `self._*` it touches lives on GuiApi.
 """
 import logging
+import os
 import secrets
+from functools import partial
 from pathlib import Path
 
 import webview
@@ -13,14 +15,39 @@ import artifact_store
 from gui_endpoint import _api_method, pick_path   # + the dialog unwrap
 from gui_worker import ConsolidateWorker
 from paths import (OUTPUT_ROOT, list_output_days, list_output_days_for_report,
-                   manual_comparisons_dir)
+                   manual_comparisons_dir, output_day_dir)
 from report_catalog import compare_file_sides, consolidator_by_export_subdir
-from reports import (COMPARE_REPORTS, CONSOLIDATE_REPORTS,
+from reports import (COMPARE_REPORTS, CONSOLIDATE_REPORTS, EXPORT_REPORTS,
                      compare_index_for_key, compare_input_accepts_suffix,
                      compare_input_extensions,
                      consolidate_index_for_key)
 
 ui_log = logging.getLogger("tsmis.ui")
+_EXPORT_SUFFIX = {spec.subdir: ".pdf" if fmt == "PDF" else ".xlsx"
+                  for _, fmt, spec in EXPORT_REPORTS if fmt in ("Excel", "PDF")}
+
+
+def _has_report_export(folder):
+    """A real export, using the same file rule as the matrices. Stop on the
+    first file; the picker does not need a statewide timestamp or count."""
+    suffix = _EXPORT_SUFFIX.get(folder.name, "")
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if (not entry.name.lower().endswith(suffix)
+                        or not artifact_store.is_report_data_file(entry.name)):
+                    continue
+                try:
+                    if entry.is_file():
+                        return True
+                except OSError as e:
+                    ui_log.info("export picker: skipping %s (%s: %s)",
+                                entry.path, type(e).__name__, e)
+    except FileNotFoundError:  # silent-ok: an unexported report has no folder
+        return False
+    except OSError as e:
+        ui_log.info("export picker: cannot read %s (%s: %s)", folder, type(e).__name__, e)
+    return False
 
 
 def _comparison_overwrite_authorizer(out, mode, confirmed_twin=None, *,
@@ -79,9 +106,11 @@ class GuiCompareMixin:
         else:
             # Offer only the run-folder days where THIS report was actually
             # exported, so the picker never lists a day the report is absent from.
-            subdir = getattr(mod, "SUBDIR", None)
-            if subdir:
-                info["days"] = list_output_days_for_report(subdir)
+            info["days"] = [d for d in list_output_days()
+                            if _has_report_export(mod.input_dir_for(d))]
+            # Keep pre-dated exports usable without inventing an "older
+            # exports" option on a fresh copy or in a folder of lock files.
+            info["legacy"] = not info["days"] and _has_report_export(mod.input_dir_for(None))
         return info
 
     @_api_method
@@ -102,7 +131,7 @@ class GuiCompareMixin:
         return {"ok": True}
 
     @_api_method
-    def start_consolidate(self, report_key, day):
+    def start_consolidate(self, report_key, day, overwrite_path=None):
         # Validate the report KEY + day BEFORE claiming the slot -- otherwise a bad
         # key would leave self._task set, wedging the task gate "consolidate"
         # forever (every later action blocked until restart).
@@ -114,19 +143,36 @@ class GuiCompareMixin:
         except ValueError as e:
             return {"error": str(e)}
         label, mod = row
+        source = mod.input_dir_for(day)
+        out = mod.out_path_for(day)
+        if not getattr(mod, "INPUT_NOTE", None) and not _has_report_export(source):
+            return {"error": "No export was found for this report. Export it first "
+                             "or choose another day."}
+        # The browser only echoes the path the user approved. It cannot choose
+        # the destination. A workbook that arrived since a no-overwrite preview
+        # must not inherit consent, even if it appears after the worker starts.
+        approved = overwrite_path == str(out) and out.is_file()
+        if (overwrite_path is not None or out.exists()) and not approved:
+            return {"error": "The output changed. Start consolidation again to "
+                             "check the workbook before replacing it."}
+        # With day=None the core defaults to the newest dated folder, which
+        # might belong to a different report. Pin BOTH paths to the preview.
+        run = partial(mod.consolidate, input_dir=source, out_path=out)
         err = self._claim_task_error("consolidate")
         if err:
             return err
-        self.cancel_event.clear()
-        self._emit_log(f"Starting consolidation: {label}" + (f"   ·   {day}" if day else ""))
-        self._set_dot("busy", f"Consolidating {label}…")
-        self._emit({"t": "run_started", "mode": "consolidate",
-                    "label": f"Consolidating {label}…"})
-        self._push_state()
-        # Overwrite was resolved by the UI before start (consolidate_info +
-        # confirm dialog), so the injected callback just says yes.
-        ConsolidateWorker(mod.consolidate, self._gated_queue(), self.cancel_event,
-                          lambda _p: True, day=day).start()
+        try:
+            self.cancel_event.clear()
+            self._emit_log(f"Starting consolidation: {label}" + (f"   ·   {day}" if day else ""))
+            self._set_dot("busy", f"Consolidating {label}…")
+            self._emit({"t": "run_started", "mode": "consolidate",
+                        "label": f"Consolidating {label}…"})
+            self._push_state()
+            ConsolidateWorker(run, self._gated_queue(), self.cancel_event,
+                              lambda path: approved and Path(path) == out, day=day).start()
+        except Exception:
+            self._end_task()  # no worker will send a terminal to free the GUI
+            raise
         return {"ok": True}
 
     # ---- comparisons (TSMIS vs TSN files / env vs env run folders) -----------------
@@ -357,13 +403,14 @@ class GuiCompareMixin:
         if kind != "files":
             return {"error": "This comparison type takes folders, not files."}
         if not tsmis_path or not tsn_path:
-            return {"error": "Pick both files first (a TSMIS and a TSN workbook)."}
+            return {"error": "Pick two different input files first."}
         # CMP-AUD-016: preflight existence + type/role for the recipe BEFORE the task
         # is claimed and the Save dialog opens — a stale (deleted/moved) or wrong-type
         # selection carried over from another recipe is refused here with a clear
         # message, not deep in the adapter after the run already owns the gate. (The
         # comparator still enforces its own loader contract on top of this.)
-        for role, side, p in (("TSMIS", "tsmis", tsmis_path), ("TSN", "tsn", tsn_path)):
+        for role, side, p in ((getattr(mod, "file_a_label", "TSMIS"), "tsmis", tsmis_path),
+                              (getattr(mod, "file_b_label", "TSN"), "tsn", tsn_path)):
             fp = Path(p)
             if not fp.is_file():
                 return {"error": f"The selected {role} file no longer exists — "
@@ -371,6 +418,8 @@ class GuiCompareMixin:
             if not compare_input_accepts_suffix(report_key, side, fp.suffix):
                 return {"error": f"The selected {role} file isn't a supported type "
                                  "for this comparison — pick the right file."}
+        if os.path.samefile(tsmis_path, tsn_path):
+            return {"error": "Both inputs point to the same file. Pick two different files."}
         mode = self._compare_mode(want_formulas, want_values)
         if mode is None:
             return {"error": "Tick at least one output (values and/or live formulas)."}
@@ -472,7 +521,8 @@ class GuiCompareMixin:
         subdir = getattr(adapter, "subdir", None)
         if kind != "folders" or not subdir:
             return {"folders": list_output_days()}
-        return {"folders": list_output_days_for_report(subdir)}
+        return {"folders": [d for d in list_output_days()
+                            if _has_report_export(output_day_dir(d) / subdir)]}
 
     @_api_method
     def start_compare_env(self, report_key, dir_a, dir_b,
@@ -504,13 +554,13 @@ class GuiCompareMixin:
                 if Path(raw).is_absolute():
                     continue
                 sub = p / subdir
-                try:
-                    present = sub.is_dir() and any(sub.iterdir())
-                except OSError:
-                    present = False
-                if not present:
+                if not _has_report_export(sub):
                     return {"error": f"The folder “{raw}” has no {label} export "
                                      "to compare — pick one that does."}
+        if not pa.is_dir() or not pb.is_dir():
+            return {"error": "An export folder is no longer available. Pick it again."}
+        if os.path.samefile(pa, pb):
+            return {"error": "Both inputs point to the same folder. Pick two different folders."}
         mode = self._compare_mode(want_formulas, want_values)
         if mode is None:
             return {"error": "Tick at least one output (values and/or live formulas)."}

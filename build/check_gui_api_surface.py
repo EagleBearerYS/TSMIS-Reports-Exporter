@@ -126,7 +126,7 @@ FROZEN_API = {
     "set_baseline_matrix_report", "set_baseline_matrix_row_order",
     "set_baseline_matrix_day_order", "set_baseline_matrix_source",
     "add_day_matrix_day", "apply_site_preset", "attach", "build_day_cell", "cancel_login",
-    "cancel_run", "capture_site_source", "check_environments", "check_updates",
+    "cancel_run", "capture_site_source", "check_environments", "check_saved_signin", "check_updates",
     "clear_saved_login", "open_site_captures_folder",
     "confirm_compare_overwrite", "consolidate_info", "consolidate_matrix_tsn",
     "day_matrix_info", "decline_overwrite",

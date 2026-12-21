@@ -17,6 +17,7 @@ from common import DATA_SOURCES, ENVIRONMENTS, ROUTES, parse_routes
 from exporter_parallel import MAX_WORKERS, default_worker_count
 from gui_endpoint import _api_method, pick_path   # + the dialog unwrap
 from gui_worker import BatchWorker, ExportWorker
+from site_target import combo_url, get_site
 from paths import OUTPUT_ROOT
 from reports import enabled_export_reports, resolve_export_keys
 
@@ -67,10 +68,13 @@ class GuiExportMixin:
             except (TypeError, ValueError):
                 n_workers = max(2, default_worker_count())
 
+        n_workers = min(n_workers, len(run_routes)) or 1
         err = self._claim_task_error("export")
         if err:
             return err
         with self._lock:
+            self._last_export_target = (*get_site(), combo_url(*get_site()))
+            self._last_results = []
             self._fast_run = n_workers > 1
             self._last_summary = None       # the previous run's card clears now
             self._last_run_folder = None
@@ -100,7 +104,7 @@ class GuiExportMixin:
                               auto_consolidate=bool(auto_consolidate))
         with self._lock:
             self._export_worker = worker
-        worker.start()
+        self._start_browser_worker(worker)
         return {"ok": True}
 
     @_api_method
@@ -122,10 +126,15 @@ class GuiExportMixin:
         # so the retry stays complete without the engine needing per-spec lists.
         routes = sorted({r for _, fr in failing for r in fr})
 
-        err = self._claim_task_error("export")
-        if err:
-            return err
         with self._lock:
+            target = self._last_export_target
+            if target and target != (*get_site(), combo_url(*get_site())):
+                return {"error": "These routes failed on a different target. Switch back to "
+                                 f"{target[0].upper()} / {target[1].title()} and its original "
+                                 "site address before retrying."}
+            err = self._claim_task_error("export")
+            if err:
+                return err
             self._fast_run = False
             self._last_summary = None
             self._last_run_folder = None
@@ -141,7 +150,7 @@ class GuiExportMixin:
                               workers=1, routes=routes, pause_event=self.pause_event)
         with self._lock:
             self._export_worker = worker
-        worker.start()
+        self._start_browser_worker(worker)
         return {"ok": True}
 
     @_api_method
@@ -176,14 +185,27 @@ class GuiExportMixin:
         small UI summary, or None."""
         m = batch_manifest.load()
         if m and batch_manifest.pending(m):
-            return {"reports": list(m.get("reports", [])),
+            labels = {spec.subdir: label for _, label, _, spec in enabled_export_reports()}
+            pending = []
+            for step in m["steps"]:
+                if step["status"] == "done":
+                    continue
+                keys = batch_manifest.pending_reports(m, step)
+                pending.append({
+                    "environment": f"{step['src']}-{step['env']}".upper(),
+                    "remaining": [labels.get(key, key) for key in keys],
+                    "unavailable": [labels.get(key, key) for key in keys
+                                    if key in step.get("unavailable", [])],
+                })
+            return {"reports": list(m.get("reports", [])), "steps": pending,
+                    "revision": batch_manifest.revision(m), "dest": m.get("dest", ""),
                     "pending": len(batch_manifest.pending(m)),
                     "total": len(m.get("steps", []))}
         return None
 
     @_api_method
     def start_batch_export(self, report_keys, env_keys, fast, workers,
-                           auto_consolidate=False):
+                           auto_consolidate=False, replace_revision=None):
         """B3 Export Everything: export the selected report types across the
         selected environments, sequentially, with a persistent manifest so it can
         resume across restarts. Reports travel by stable export-op KEY (P3 / §C.5):
@@ -201,22 +223,43 @@ class GuiExportMixin:
         combos = self._parse_env_keys(env_keys)
         if not combos:
             return {"error": "Pick at least one environment."}
+        if len(combos) != len(env_keys):
+            return {"error": "An environment is invalid or repeated. Reopen the tab and pick again."}
         n_workers = 1
         if fast:
             try:
                 n_workers = max(2, min(int(workers), MAX_WORKERS))
             except (TypeError, ValueError):
                 n_workers = max(2, default_worker_count())
-        err = self._claim_task_error("batch")
-        if err:
-            return err
+        # A one-report refresh and a fresh batch share the same manifest.
+        # Never silently discard another unfinished selection.
+        with self._lock:
+            if self._task:
+                return {"error": "A task is already running."}
+            prior = batch_manifest.load()
+            if prior and batch_manifest.pending(prior):
+                revision = batch_manifest.revision(prior)
+                if replace_revision != revision:
+                    return {"error": "There is an unfinished Export Everything batch.",
+                            "confirm_replace": revision}
+            dest = settings.get_batch_dest()
+            if not batch_manifest.valid_destination(dest):
+                return {"error": "Choose a local destination folder before starting Export Everything."}
+            manifest = batch_manifest.build(keys, combos, bool(fast), n_workers,
+                                            bool(auto_consolidate), dest=dest)
+            err = self._claim_task_error("batch")
+            if err:
+                return err
+        try:
+            batch_manifest.save(manifest)
+        except Exception:
+            with self._lock:
+                self._last_batch_outcome = None
+            self._end_task()
+            raise
         self.cancel_event.clear()
         self.skip_event.clear()
         self.pause_event.clear()
-        dest = settings.get_batch_dest()
-        manifest = batch_manifest.build(keys, combos, bool(fast), n_workers,
-                                        bool(auto_consolidate), dest=dest)
-        batch_manifest.save(manifest)
         with self._lock:
             self._fast_run = n_workers > 1
             self._batch_resume = None
@@ -235,9 +278,14 @@ class GuiExportMixin:
         self._emit({"t": "run_started", "mode": "batch", "label": "Working…",
                     "workers": n_workers})
         self._push_state()
-        BatchWorker(manifest, self._gated_queue(), self.cancel_event, self.skip_event,
-                    self.pause_event).start()
+        self._start_batch_worker(manifest)
         return {"ok": True}
+
+    def _start_batch_worker(self, manifest):
+        worker = BatchWorker(manifest, self._gated_queue(), self.cancel_event,
+                             self.skip_event, self.pause_event)
+        worker.on_worker = self._set_export_worker
+        self._start_browser_worker(worker)
 
     @_api_method
     def report_library_info(self):
@@ -262,19 +310,30 @@ class GuiExportMixin:
         return {"dest": dest}
 
     @_api_method
-    def resume_batch(self):
-        """Continue a saved, interrupted batch from its next pending environment."""
-        m = batch_manifest.load()
-        if not m or not batch_manifest.pending(m):
-            return {"error": "There's no saved batch to resume."}
-        err = self._claim_task_error("batch")
-        if err:
-            return err
+    def resume_batch(self, revision=None):
+        """Recheck saved promotions and retry unfinished report editions."""
+        with self._lock:
+            m = batch_manifest.load()
+            if not m or not batch_manifest.pending(m):
+                return {"error": "There's no saved batch to resume."}
+            if not batch_manifest.valid_destination(m.get("dest")):
+                return {"error": "The saved batch has an invalid destination. "
+                                 "Choose a local folder and start a new batch."}
+            if revision and revision != batch_manifest.revision(m):
+                return {"error": "The saved batch changed. Reopen the tab before resuming."}
+            # Keep corrupt worker counts out of the per-browser progress strip.
+            n_workers = m.get("workers", 1) if m.get("fast") else 1
+            if type(n_workers) is not int or not 1 <= n_workers <= MAX_WORKERS:
+                return {"error": "The saved batch has an invalid browser count. "
+                                 "Discard it and start a new batch."}
+            err = self._claim_task_error("batch")
+            if err:
+                return err
         self.cancel_event.clear()
         self.skip_event.clear()
         self.pause_event.clear()
         with self._lock:
-            self._fast_run = bool(m.get("fast"))
+            self._fast_run = n_workers > 1
             self._batch_resume = None
             self._last_summary = None
             self._last_run_folder = None
@@ -282,19 +341,25 @@ class GuiExportMixin:
         pend, total = len(batch_manifest.pending(m)), len(m.get("steps", []))
         self._emit_log(f"Resuming Export Everything — {pend} of {total} "
                        "environment(s) left.")
+        self._emit_log(f"  Destination: {m['dest']}")
         self._set_dot("busy", "Export Everything…")
         self._emit({"t": "run_started", "mode": "batch", "label": "Working…",
-                    "workers": m.get("workers", 1) if m.get("fast") else 1})
+                    "workers": n_workers})
         self._push_state()
-        BatchWorker(m, self._gated_queue(), self.cancel_event, self.skip_event,
-                    self.pause_event).start()
+        self._start_batch_worker(m)
         return {"ok": True}
 
     @_api_method
-    def discard_batch(self):
+    def discard_batch(self, revision=None):
         """Forget a saved, interrupted batch (the user doesn't want to resume)."""
-        batch_manifest.clear()
         with self._lock:
+            if self._task == "batch":
+                return {"error": "Stop the running batch before discarding its progress."}
+            if revision and revision != batch_manifest.revision(batch_manifest.load()):
+                return {"error": "The saved batch changed. Reopen the tab before discarding."}
+            batch_manifest.clear()
+            if batch_manifest.load():
+                return {"error": "The saved batch could not be discarded. Check folder permissions."}
             self._batch_resume = None
         self._emit_log("Discarded the saved Export Everything batch.")
         self._push_state()
@@ -304,6 +369,7 @@ class GuiExportMixin:
         with self._lock:
             self._batch = {"label": payload.get("label", ""),
                            "done": payload.get("done", 0),
+                           "position": payload.get("position"),
                            "total": payload.get("total", 0),
                            "src": payload.get("src"),
                            "env": payload.get("env"),
@@ -323,7 +389,8 @@ class GuiExportMixin:
                            "restarting the app.")
         else:
             self._emit_log(f"Export Everything ended — {done} of {total} "
-                           "environment(s) done; some were left pending (see the log).")
+                           "environment(s) done. See Everything ▸ Refresh & export "
+                           "for pending reports. Resume verifies saved reports before retrying.")
         # Aggregate batch outcome for run_ended (P1-B02): complete only when every
         # environment finished; else partial (some kept last-good) / cancelled.
         bcompletion = payload.get("completion") or (
@@ -331,10 +398,8 @@ class GuiExportMixin:
             else outcome.CANCELLED if payload.get("cancelled") else outcome.PARTIAL)
         bartifact = (outcome.PROMOTED if bcompletion == outcome.COMPLETE
                      else outcome.PREVIOUS_PRESERVED)
-        resume = self._pending_batch()        # recompute outside the lock
         with self._lock:
             self._batch = None
-            self._batch_resume = resume
             self._last_batch_outcome = {"completion": bcompletion, "artifact": bartifact}
         self._flash_taskbar()
         self._end_task()
@@ -346,12 +411,13 @@ class GuiExportMixin:
         report wait; a long download can delay it until the next route)."""
         with self._lock:
             worker = self._export_worker
-            running = self._task == "export" or (
+            running = self._task in ("export", "batch") or (
                 self._task == "matrix" and self._current_job is not None
                 and self._current_job.get("kind") == "export")
-        if not running or worker is None:
-            return {"error": "No export is running."}
-        worker.request_screenshot(worker_no)
+            if not running or worker is None:
+                return {"error": "No export browser is active right now."}
+            if not worker.request_screenshot(worker_no):
+                return {"error": "That browser is no longer active. Choose an active browser."}
         ui_log.info("preview requested for browser %s", worker_no)
         return {"ok": True}
 

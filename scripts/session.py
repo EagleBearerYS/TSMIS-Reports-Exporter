@@ -19,7 +19,7 @@ from edge_device import open_edge_device_context
 log = logging.getLogger("tsmis.auth")
 
 
-def new_authed_browser(p, parallel=False):
+def new_authed_browser(p, parallel=False, *, saved_only=False, should_cancel=None):
     """Launch a headless browser ready to drive TSMIS.
 
     With a valid saved session, restores it into the user's preferred browser
@@ -50,8 +50,13 @@ def new_authed_browser(p, parallel=False):
         state = None
 
     if state is None:
+        if saved_only:
+            # An isolated check must never switch to the shared Edge profile
+            # if the file disappears between scheduling and launch.
+            raise AuthError("The saved sign-in is no longer available.")
         log.info("auth: DEVICE SIGN-IN mode (persistent Edge profile, no auth file)")
-        ctx, page = open_edge_device_context(p)   # raises AuthError if it can't sign in
+        kwargs = {"should_cancel": should_cancel} if should_cancel else {}
+        ctx, page = open_edge_device_context(p, **kwargs)
         return ctx, ctx, page
 
     age = _auth_file_age_hours()
@@ -59,6 +64,10 @@ def new_authed_browser(p, parallel=False):
              f" (saved {age:.1f} h ago)" if age is not None else "",
              " [parallel worker]" if parallel else "")
     browser = launch_browser(p, headless=True, parallel=parallel, args=_LNA_ARGS)
-    ctx = _new_app_context(browser, storage_state=state)
-    page = ctx.new_page()
+    try:
+        ctx = _new_app_context(browser, storage_state=state)
+        page = ctx.new_page()
+    except Exception:
+        browser.close()
+        raise
     return browser, ctx, page

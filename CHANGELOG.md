@@ -3,6 +3,57 @@
 All notable changes to TSMIS Reports Exporter, newest first. Each GitHub
 release shows only its own section (see `build/gen_release_notes.py`).
 
+## v0.58.3 — 2026-12-21
+
+Start an export or comparison while the automatic sign-in check runs. The app
+now remembers your data source and environment when you reopen it.
+
+**After updating**
+
+- Select your usual pair once, for example **ARS / Prod**. The old version
+  didn't store this selection. New installations still start on SSOR / Prod.
+- Open the sign-in status to see the saved session and Microsoft Edge separately.
+  **Saved** means a session is available to try. **Verified** means a recent
+  check succeeded. You can check either method, renew an expired session, or
+  work with existing files offline.
+- Rebuild older **Three Days** and **Three-way** cells once to verify their
+  counts against the saved workbooks. Older files remain on disk.
+- Give each person an original release zip. A used folder can contain private
+  sessions, logs and reports.
+
+**Sign-in and startup**
+
+- Automatic checks yield to your first click. A job that needs the same Edge
+  profile waits for the browser to close in the background. The manual
+  **Check all environments** action remains a separate, cancellable task.
+- If the saved session fails the initial sign-in, an export can retry once
+  with Edge and one browser. Network problems, wrong environments and denied
+  access get separate messages. A failed check leaves the saved file in place.
+- Changing addresses saves the six-site preset together. Retry checks the
+  original export target. A temporary settings lock can no longer erase other
+  preferences.
+- A second launch using the same data folder gives a clear message. If the
+  usual local port is busy, the window opens on an available port. Windows
+  permissions for new sign-in files and Edge profiles use the current account
+  identifier.
+
+**Exports and comparisons**
+
+- Export Everything continues past explicitly unavailable reports. It preserves
+  the last good files, lists unfinished work and verifies completed reports
+  before resuming. Incomplete route sets and unexpected files stop replacement.
+- The app explains empty matrices, missing layers and missing exports. Compare
+  updates the displayed day when browsing to another workbook. Consolidate
+  checks the exact input and output before writing.
+- Three Days and Three-way check that saved counts and workbooks belong to the
+  same completed run. Accented letters and other meaningful Unicode changes
+  keep their difference labels. The comparison totals are unchanged by this
+  labeling fix.
+- A copied TSN workbook can retain its verified status when only its timestamp
+  changed and the source files, build record and workbook still agree.
+
+[Comparison coverage and remaining work](https://github.com/EagleBearerYS/TSMIS-Reports-Exporter/blob/v0.58.3/docs/comparison-coverage.md)
+
 ## v0.58.2 — 2026-12-17
 
 Clean Road Highway comparisons work with the site's new Excel files (exports from

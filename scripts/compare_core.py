@@ -36,6 +36,7 @@ import difflib
 import math
 import re
 import textwrap
+import unicodedata
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
@@ -710,13 +711,20 @@ def _is_plus_run(v):
 _REPRESENTATION_STRIP_RE = re.compile(r"[^0-9A-Za-z]+")
 
 
+def _representation_unicode_key(text):
+    # A mark can be part of a letter even when stored separately (N + tilde).
+    return "".join(ch for ch in text.casefold()
+                   if ch.isalnum() or unicodedata.category(ch).startswith("M"))
+
+
 def representation_only(a, b):
     """True when two DIFFERING cell texts carry the same characters once
     presentation is set aside — the measured HF-09 / PCOA-FINAL-013 class.
 
-    The rule is one line and deliberately blunt: fold letter case and drop
-    every non-alphanumeric character, then compare. That single test covers
-    each class the audit measured on the frozen corpus — separator style
+    Require the original nonempty, case-insensitive ASCII letter/digit match.
+    For text outside ASCII, also check all Unicode letters, numbers and marks
+    so a dropped letter in PEÑA ROAD vs PEA ROAD cannot pass as punctuation.
+    This retains the classes measured on the frozen corpus — separator style
     ("NEVADA STATE LINE , END OF COUNTY" vs "NEVADA STATE LINE /END OF
     COUNTY"; "SLO SB CO LINE" vs "SLO/SB CO LINE"), spacing ("NB OFF TO S.
     GEYSERVILLE" vs "NB OFF TO S.GEYSERVILLE"), letter case ("CITRUS AVE OC
@@ -736,7 +744,11 @@ def representation_only(a, b):
         return False
     folded_a = _REPRESENTATION_STRIP_RE.sub("", a).casefold()
     folded_b = _REPRESENTATION_STRIP_RE.sub("", b).casefold()
-    return bool(folded_a) and folded_a == folded_b
+    if not folded_a or folded_a != folded_b:
+        return False
+    if a.isascii() and b.isascii():
+        return True
+    return _representation_unicode_key(a) == _representation_unicode_key(b)
 
 
 def _medwid_norm(t):

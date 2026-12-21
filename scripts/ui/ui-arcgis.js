@@ -392,8 +392,8 @@ function renderArcgisLibrary(lib) {
   $("agLibHint").textContent = !lib.staged
     ? "No layers yet — refresh them on the Layers tab, then build the ArcGIS reports."
     : stale
-      ? `${stale} ArcGIS report${stale > 1 ? "s were" : " was"} built from older layers — refresh `
-        + `${stale > 1 ? "them" : "it"} on ArcGIS reports, then rebuild the stale comparisons.`
+      ? `Refresh ${stale} ArcGIS report${stale > 1 ? "s" : ""} on the ArcGIS reports tab, `
+        + "then rebuild the affected comparisons."
       : "Every row — Excel and PDF alike — is compared with the newest ArcGIS build of its "
         + "report, picked up automatically.";
   const chips = $("agLibIssues");
@@ -419,9 +419,10 @@ function agBuildLine(b) {
              cls: "warn" };
   }
   const asof = b.asof ? `as of ${b.asof}` : "as-of unknown";
-  if (b.stale_reason === "outcome_untrusted") return { text: `${asof} · outcome unknown — refresh it`, cls: "warn" };
+  if (b.stale_reason === "outcome_untrusted") return { text: `${asof} · refresh to verify the build`, cls: "warn" };
   if (b.stale_reason === "drop_changed") return { text: `${asof} · from older layers — refresh it`, cls: "warn" };
   if (b.stale_reason === "build_changed") return { text: `${asof} · built by an older version — refresh it`, cls: "warn" };
+  if (b.completion === "partial") return { text: `${asof} · partial — see the Notes sheet`, cls: "warn" };
   return { text: `${asof} · current layers`, cls: "ok" };
 }
 
@@ -435,9 +436,10 @@ function agRowSideLine(rk, b, supported) {
   }
   if (!b || !b.built) return { text: "no ArcGIS build yet — build it", cls: "warn" };
   const asof = b.asof ? `vs ArcGIS as of ${b.asof}` : "vs ArcGIS (as-of unknown)";
-  if (b.stale_reason === "outcome_untrusted") return { text: "ArcGIS build outcome unknown", cls: "warn" };
+  if (b.stale_reason === "outcome_untrusted") return { text: "Refresh to verify the ArcGIS build", cls: "warn" };
   if (b.stale_reason === "drop_changed") return { text: `${asof} · older layers`, cls: "warn" };
   if (b.stale_reason === "build_changed") return { text: `${asof} · older build`, cls: "warn" };
+  if (b.completion === "partial") return { text: `${asof} · partial`, cls: "warn" };
   return { text: asof, cls: "ok" };
 }
 
@@ -521,7 +523,7 @@ async function renderArcgisMatrix() {
   grid.textContent = "";
   if (!snap.rows.length) {
     mxNoRows(grid);
-    wireArcgisMatrixFooter();
+    wireArcgisMatrixFooter(snap);
     updateArcgisMatrixProgress();
     return;
   }
@@ -532,7 +534,7 @@ async function renderArcgisMatrix() {
     empty.textContent = "Add an export day from Matrix options to compare each export — "
       + "Excel and PDF — against its report's ArcGIS build. The builds live on ArcGIS reports.";
     grid.appendChild(empty);
-    wireArcgisMatrixFooter();
+    wireArcgisMatrixFooter(snap);
     updateArcgisMatrixProgress();
     return;
   }
@@ -661,23 +663,13 @@ async function renderArcgisMatrix() {
     });
   });
 
-  wireArcgisMatrixFooter();
+  wireArcgisMatrixFooter(snap);
   updateArcgisMatrixProgress();
 }
 
-function wireArcgisMatrixFooter() {
-  const ba = $("btnAgMxBuildAll");
-  if (ba) ba.onclick = async () => {
-    const r = await api.rebuild_arcgis_matrix("all");
-    if (r && r.nothing) showMessage("info", "Nothing to build", "Build the ArcGIS reports (ArcGIS reports) and add an exported day first.");
-    else if (r && r.error) showMessage("error", "Can't build", r.error);
-  };
-  const rb = $("btnAgMxRebuildAll");
-  if (rb) rb.onclick = async () => {
-    const r = await api.rebuild_arcgis_matrix("stale");
-    if (r && r.nothing) showMessage("info", "Up to date", "Every Reports-vs-ArcGIS comparison is current.");
-    else if (r && r.error) showMessage("error", "Can't rebuild", r.error);
-  };
+function wireArcgisMatrixFooter(snap) {
+  mxBuildButtons(snap, "AgMx", (scope) => api.rebuild_arcgis_matrix(scope),
+    "Check that an exported report has a matching build on ArcGIS reports.");
   const of = $("btnAgMxOpenComparisons");
   if (of) of.onclick = async () => {
     const r = await api.open_arcgis_comparisons_folder();
