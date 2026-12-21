@@ -577,7 +577,7 @@ own regeneration tooling (`tools/screenshots.py`). Full detail: [website.md](web
 
 ## CI: three workflows
 
-CI is **three** workflows, not two:
+Three workflows cover releases and testing.
 
 - **`checks.yml`** — the fast blocking gate below, every push/PR.
 - **`release.yml`** — tag-triggered; builds + gates the three variants. Since
@@ -598,7 +598,8 @@ build if checks.yml ever misses a check on disk (or lists a deleted one).
 
 `.github/workflows/checks.yml` runs on every push/PR (separate from the release
 gate). Blocking steps: byte-compile all sources (`compileall scripts build
-version.py`), then the pure-Python golden guards:
+version.py`), run the Python and JavaScript checks, then lint `scripts` with Ruff.
+The checks include the following groups.
 
 - Product-name guard: `check_no_misspelling.py` (fails the build if the product
   name is ever mis-typed — it is always TSMIS)
@@ -634,8 +635,10 @@ version.py`), then the pure-Python golden guards:
   `check_highway_log_columns`, `check_highway_log_ditto`,
   `check_highway_log_roadbed`, `check_a1_filenames`
 
-Advisory (never block): `ruff check --select E9,F63,F7,F82`, `bandit -lll -iii`,
-`pip-audit`. Full check list + how to run them locally → [verification-and-testing.md](verification-and-testing.md).
+Bandit and two `pip-audit` checks are advisory. One audit resolves the
+requirements used by the console setup. The other reads the full Windows
+lock, including packaging tools, with `--disable-pip --require-hashes`.
+Review the results before tagging. See [the verification guide](verification-and-testing.md).
 
 > **GOTCHA — cp1252 stdout reds CI:** the regression checks print Unicode (e.g.
 > the ` ≠ ` diff marker). The Windows runner's default cp1252 stdout CRASHES on

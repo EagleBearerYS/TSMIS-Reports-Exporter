@@ -203,7 +203,8 @@ narrative: [lessons.md](lessons.md); the strip routine itself is
   previous version.
 - A read-only install can't self-update; it opens the release page instead.
 - Build-time dependencies are hash-pinned in `requirements-build.lock.txt` and
-  `build.ps1` installs them with `--require-hashes`; CI also runs `pip-audit`.
+  `build.ps1` installs them with `--require-hashes`. CI audits the resolved
+  console requirements and the complete Windows lock, including build tools.
 
 ## 6. Known gaps (honest disclosure)
 

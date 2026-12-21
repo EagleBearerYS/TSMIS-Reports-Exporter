@@ -5,25 +5,16 @@
 # --require-hashes; this file remains the human-facing source the .bat setup uses and
 # the lock is regenerated from. Built + locked for Windows + CPython 3.11.
 #
-# NOTE: no browser is bundled. The app drives the machine's installed Microsoft
-# Edge / Google Chrome via channel="msedge"/"chrome" (see
-# scripts/common.launch_browser), so the Playwright pin only fixes the bundled
-# Node DRIVER (node.exe) -- there is no Chromium revision to keep in lockstep.
-# Playwright's CDP is stable across evergreen Edge/Chrome; bump this only if a
-# browser update ever outruns the driver (then rebuild). version.py
-# PLAYWRIGHT_VERSION must match this pin (build/check_build_env.py asserts it).
+# The standard Windows app drives installed Edge or Chrome. The with-browser
+# download and batch setup install the Chromium revision for this driver.
+# Keep version.py PLAYWRIGHT_VERSION in sync (build/check_build_env.py).
 playwright==1.60.0
 pdfplumber==0.11.9
-# pdfplumber -> pdfminer.six -> cryptography. Pin the EXISTING transitive (NOT a new
-# dependency -- RR1-C2) so the hash-locked build has a stable, explicit anchor for it.
-# Bump in lockstep with pdfminer.six.
-cryptography==48.0.1
-# pdfplumber's OTHER transitives, LOAD-BEARING since v0.21.0: the visual-evidence
-# generator rasterizes PDF pages (pdfplumber.to_image -> pypdfium2) and draws/embeds
-# the highlight images (Pillow; openpyxl's image insert needs it too). Explicit
-# anchors like cryptography above -- already in the hash lock at these versions.
-# Bump in lockstep with pdfplumber.
-pillow==12.2.0
+# Pin pdfminer.six's cryptography dependency and pdfplumber's rendering
+# dependencies in both installation paths. PDF evidence uses the renderer,
+# Pillow and openpyxl together. Pillow 13 requires Python 3.11 or later.
+cryptography==51.0.1
+pillow==13.0.0
 pypdfium2==5.9.0
 openpyxl==3.1.5
 # GUI shell: renders scripts/ui in an Edge WebView2 window (gui_main/gui_api).

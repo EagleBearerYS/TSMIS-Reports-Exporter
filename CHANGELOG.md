@@ -39,6 +39,9 @@ now remembers your data source and environment when you reopen it.
 
 **Exports and comparisons**
 
+- Updated Pillow and cryptography for PDF processing and updated the Windows
+  build tools. The source setup checks for Python 3.11 or newer before installing
+  packages. The portable apps still require no Python setup.
 - Export Everything continues past explicitly unavailable reports. It preserves
   the last good files, lists unfinished work and verifies completed reports
   before resuming. Incomplete route sets and unexpected files stop replacement.

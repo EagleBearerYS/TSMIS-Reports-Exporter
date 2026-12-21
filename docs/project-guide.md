@@ -699,11 +699,12 @@ matching `docs/` file (see the table above).
 
 ## Pinned versions
 
-`version.py` / `requirements*.txt`: `playwright==1.60.0` (Node driver only — no
-Chromium ships in the default build), `pdfplumber==0.11.9`
-(→ `pdfminer.six==20251230`; its `pillow==12.2.0` + `pypdfium2==5.9.0`
-transitives are LOAD-BEARING since v0.21.0 — the evidence-image render stack —
-and pinned explicitly), `openpyxl==3.1.5`, `pywebview==6.2.1`
+The Windows app uses `playwright==1.60.0` for the browser driver. The standard
+build uses installed browsers and the with-browser build includes Chromium.
+PDF reading and evidence rendering use `pdfplumber==0.11.9`,
+`pdfminer.six==20251230`, `cryptography==51.0.1`, `pillow==13.0.0` and
+`pypdfium2==5.9.0`. The build lock also pins `setuptools==84.2.1`.
+Other principal packages are `openpyxl==3.1.5`, `pywebview==6.2.1`
 (→ `pythonnet`/`clr_loader`), `pyinstaller==6.20.0`,
 `pyinstaller-hooks-contrib==2026.5`. Built/tested on **Python 3.11**. Rationale +
 the three release variants: [docs/build-and-release.md](build-and-release.md).

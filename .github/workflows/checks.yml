@@ -3,10 +3,8 @@ name: checks
 # Lightweight static + regression checks on every push / PR (separate from the
 # release gate in release.yml, which builds + smoke-tests the frozen bundle).
 #
-# Blocking: byte-compile everything, and run the pure-Python regression guards
-# (the export-engine / GUI-bridge / updater audit-fix checks AND the
-# regression-locked comparison-engine + consolidator checks). Advisory
-# (surface findings, never block a push): ruff error rules, bandit, pip-audit.
+# Compilation, all regression checks and ruff block failures.
+# Bandit and both dependency audits report findings for review.
 
 on:
   push:
@@ -64,6 +62,10 @@ jobs:
         continue-on-error: true
         run: bandit -r scripts -lll -iii
 
-      - name: pip-audit (known-vulnerable deps — advisory)
+      - name: pip-audit (console runtime dependencies — advisory)
         continue-on-error: true
         run: pip-audit -r requirements.txt
+
+      - name: pip-audit (pinned Windows build and runtime — advisory)
+        continue-on-error: true
+        run: pip-audit --disable-pip --require-hashes -r requirements-build.lock.txt

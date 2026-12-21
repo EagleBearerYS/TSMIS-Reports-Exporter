@@ -265,8 +265,9 @@ git clone https://github.com/EagleBearerYS/TSMIS-Reports-Exporter.git
 cd TSMIS-Reports-Exporter
 ```
 
-Then either double-click the numbered `.bat` files in order, or run the
-equivalents directly (Python 3.11):
+The source package requires Python 3.11 or newer for PDF evidence. The Windows
+build uses Python 3.11. For the console version, double-click the numbered
+`.bat` files in order or use the equivalent commands below.
 
 | Step | `.bat` | Equivalent |
 |---|---|---|

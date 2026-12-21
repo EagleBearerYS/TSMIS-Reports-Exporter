@@ -316,8 +316,14 @@ deferred to [the implementation handoff](planning/comparison-perfection/archive/
 `.github/workflows/checks.yml` runs them **blocking** on every push/PR (after a
 `compileall` of `scripts build version.py`). CI forces `PYTHONIOENCODING=utf-8`
 because the comparison checks print the ` ≠ ` diff marker, which a Windows cp1252
-stdout (the runner default) would crash on. Three lint/audit steps (ruff
-`E9,F63,F7,F82`; bandit `-lll -iii`; pip-audit) run **advisory** (never block).
+stdout (the runner default) would crash on. Ruff's error checks also block CI. Bandit and dependency
+audits are advisory. To review both the console installation and the packaged
+Windows build locally, use a separate environment with `pip-audit` installed.
+
+```powershell
+python -m pip_audit -r requirements.txt
+python -m pip_audit --disable-pip --require-hashes -r requirements-build.lock.txt
+```
 
 ### Engine / GUI / updater (the "og" set)
 
@@ -571,7 +577,7 @@ before it is marked done; record the result + the report's approved counts in
    against the raw source; **verify against the actual PDF/XLSX, don't relay an agent's
    claim** (the ramp-audit gotcha below). A real source inconsistency stays flagged RED.
 8. **Lock it** — record the approved counts as that report's canary in tsn-parsers.md, add
-   the new `check_*.py` to the blocking loop in `.github/workflows/checks.yml`, and for any
+   the new `build/check_*.py` for automatic discovery by `build/run_checks.py`, and for any
    `compare_core` change confirm **Route-1 = 969** unless the approved policy deliberately
    changes it; in that case enumerate every changed cell and re-bind the canary evidence.
 
