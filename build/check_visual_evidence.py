@@ -68,6 +68,22 @@ def check(name, cond):
         _fail.append(name)
 
 
+def _move_test_source(source, destination):
+    """Stage a rename race after any short-lived Windows scanner lock clears.
+
+    Only the fixture setup retries. The real publisher and identity guards
+    run once, and the check still fails if the fixture cannot be staged.
+    """
+    for attempt in range(50):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 49:
+                raise
+            time.sleep(0.1)
+
+
 # --------------------------------------------------------------------------- #
 # Stated FIRST, as an assertion rather than an import-time crash: run against a
 # runtime without the print-crop amendment, this file used to die on the first
@@ -187,7 +203,7 @@ try:
     def _swap_then_guard(destinations, sources, **kwargs):
         _guard_calls[0] += 1
         if _guard_calls[0] == 2:
-            os.replace(_swap_source, _swap_target)
+            _move_test_source(_swap_source, _swap_target)
             _swap_source.mkdir()                    # same-name decoy
         return _real_guard(destinations, sources, **kwargs)
 
@@ -428,17 +444,7 @@ try:
         target.flush()
         target.close()
         _moved_save_temp[0] = Path(target.name)
-        # Windows can refuse a rename onto a file closed a moment ago while a
-        # scanner still holds it (WinError 5, seen 2026-12-11 under -j 2).
-        # The move is this check's own staging, so it retries briefly.
-        for attempt in range(50):
-            try:
-                os.replace(_save_source, _moved_save_temp[0])
-                break
-            except PermissionError:
-                if attempt == 49:
-                    raise
-                time.sleep(0.1)
+        _move_test_source(_save_source, _moved_save_temp[0])
         _save_source.write_bytes(b"same-path decoy")
 
     ve.Workbook.save = _save_then_swap_source
