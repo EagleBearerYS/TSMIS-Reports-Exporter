@@ -5,24 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TSMIS Reports Exporter — bulk-export Caltrans TSMIS reports</title>
   <meta name="description" content="Open-source Windows tool that bulk-exports Caltrans TSMIS reports for every California state route. Unzip and run — no install.">
-  <link rel="canonical" href="https://yunusshaikh7.github.io/TSMIS-Reports-Exporter/">
+  <link rel="canonical" href="https://eaglebearerys.github.io/TSMIS-Reports-Exporter/">
 
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
 
   <meta property="og:type" content="website">
   <meta property="og:title" content="TSMIS Reports Exporter">
-  <meta property="og:description" content="Bulk-export Caltrans TSMIS reports for every California state route — in one click.">
-  <meta property="og:url" content="https://yunusshaikh7.github.io/TSMIS-Reports-Exporter/">
+  <meta property="og:description" content="Export and compare Caltrans TSMIS reports for 250+ California state routes.">
+  <meta property="og:url" content="https://eaglebearerys.github.io/TSMIS-Reports-Exporter/">
   <!-- ?v= busts the social scrapers' cached copy of the old (broken-window)
        card; bump it whenever og-image.png is regenerated. -->
-  <meta property="og:image" content="https://yunusshaikh7.github.io/TSMIS-Reports-Exporter/og-image.png?v=5">
+  <meta property="og:image" content="https://eaglebearerys.github.io/TSMIS-Reports-Exporter/og-image.png?v=6">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="TSMIS Reports Exporter">
-  <meta name="twitter:description" content="Bulk-export Caltrans TSMIS reports for every California state route — in one click.">
-  <meta name="twitter:image" content="https://yunusshaikh7.github.io/TSMIS-Reports-Exporter/og-image.png?v=5">
+  <meta name="twitter:description" content="Export and compare Caltrans TSMIS reports for 250+ California state routes.">
+  <meta name="twitter:image" content="https://eaglebearerys.github.io/TSMIS-Reports-Exporter/og-image.png?v=6">
 
   <!-- Set the effective theme before first paint (no flash). -->
   <script>
@@ -34,10 +34,6 @@
       } catch (e) {}
     })();
   </script>
-
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800&display=swap" rel="stylesheet">
 
   <style>
     :root {
@@ -69,8 +65,8 @@
     }
     html, body { height: 100%; }
     body {
-      margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden;
-      font-family: "Inter", -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+      margin: 0; min-height: 100vh; height: auto; display: flex; flex-direction: column;
+      font-family: "Segoe UI", system-ui, Arial, sans-serif;
       color: var(--ink); line-height: 1.5; -webkit-font-smoothing: antialiased;
       background-color: var(--bg);
       background-image:
@@ -102,7 +98,7 @@
 
     /* Hero — two columns, centered, fills the screen */
     .hero {
-      flex: 1; min-height: 0;
+      flex: 1 0 auto;
       display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
       align-items: center; gap: clamp(1.5rem, 3.5vw, 4rem);
       width: min(1380px, 94vw); margin: 0 auto;
@@ -125,11 +121,11 @@
     p.tag { font-size: clamp(1rem, 1.5vw, 1.2rem); color: var(--muted); margin: 0 0 2rem; max-width: 34ch; }
     .download {
       display: inline-flex; align-items: center; gap: .6rem;
-      background: var(--brand); color: #fff; font-weight: 700; font-size: 1.1rem;
+      background: #0965cc; color: #fff; font-weight: 700; font-size: 1.1rem;
       padding: .95rem 1.9rem; border-radius: 12px; box-shadow: 0 12px 30px rgba(9,105,218,.35);
       transition: transform .08s ease, background-color .2s ease;
     }
-    .download:hover { background: #0a5cc0; }
+    .download:hover { background: #0853ae; }
     .download:active { transform: translateY(1px); }
     .ver { margin-top: .95rem; font-size: .85rem; color: var(--muted); min-height: 1.2em; }
     .ver b { color: var(--ink); font-weight: 700; }
@@ -176,7 +172,7 @@
       .copy { text-align: center; }
       p.tag { margin-inline: auto; }
     }
-    @media (max-width: 520px) { .nav-links { display: none; } }
+    @media (max-width: 740px) { .nav-links { display: none; } }
   </style>
 </head>
 <body>
@@ -184,9 +180,10 @@
     <div class="brand"><span class="logo">TS</span> TSMIS Exporter</div>
     <div class="nav-right">
       <nav class="nav-links">
-        <a href="https://github.com/yunusshaikh7/TSMIS-Reports-Exporter/releases">Releases</a>
-        <a href="https://github.com/yunusshaikh7/TSMIS-Reports-Exporter/blob/main/CHANGELOG.md">Changelog</a>
-        <a href="https://github.com/yunusshaikh7/TSMIS-Reports-Exporter">GitHub</a>
+        <a href="https://github.com/EagleBearerYS/TSMIS-Reports-Exporter/blob/main/docs/comparison-coverage.md">Comparisons</a>
+        <a href="https://github.com/EagleBearerYS/TSMIS-Reports-Exporter/releases">Releases</a>
+        <a href="https://github.com/EagleBearerYS/TSMIS-Reports-Exporter/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/EagleBearerYS/TSMIS-Reports-Exporter">GitHub</a>
       </nav>
       <button class="theme-btn" id="themeBtn" type="button" aria-label="Theme: system"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg></button>
     </div>
@@ -195,14 +192,15 @@
   <main class="hero">
     <div class="copy">
       <span class="pill"><span class="dot"></span> Open source · Windows</span>
-      <h1>Bulk-export every<br><span class="grad">Caltrans TSMIS route</span></h1>
-      <p class="tag">All 250+ California state routes, in one click. Unzip and run — no installer.</p>
-      <a class="download" id="dl" href="https://github.com/yunusshaikh7/TSMIS-Reports-Exporter/releases/latest">
+      <h1>Export and compare<br><span class="grad">TSMIS reports</span></h1>
+      <p class="tag">Download Caltrans reports for 250+ state routes. Combine files and compare environments, days and TSN records.</p>
+      <a class="download" id="dl" href="https://github.com/EagleBearerYS/TSMIS-Reports-Exporter/releases/latest">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         Download for Windows
       </a>
-      <p class="ver" id="ver"></p>
-      <p class="sub"><a href="https://github.com/yunusshaikh7/TSMIS-Reports-Exporter/releases">All downloads &amp; release notes</a></p>
+      <p class="ver" id="ver">Windows 10 or 11 · Chrome or Edge</p>
+      <p class="sub"><a href="https://github.com/EagleBearerYS/TSMIS-Reports-Exporter/releases">All downloads &amp; checksums</a>
+        · <a href="https://github.com/EagleBearerYS/TSMIS-Reports-Exporter#usage">Quick start</a></p>
     </div>
 
     <div class="window">
@@ -222,7 +220,7 @@
   </main>
 
   <footer>
-    MIT licensed · Unofficial tool, not affiliated with or endorsed by Caltrans or the State of California.
+    MIT license · Independent project. Caltrans and the State of California have no affiliation with this tool.
   </footer>
 
   <script>
@@ -237,7 +235,12 @@
         dark:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>'
       };
       var btn = document.getElementById("themeBtn");
-      function pref() { try { return localStorage.getItem(KEY) || "system"; } catch (e) { return "system"; } }
+      var setting = "system";
+      try {
+        var initial = localStorage.getItem(KEY);
+        if (order.includes(initial)) setting = initial;
+      } catch (e) { /* Use the system theme. */ }
+      function pref() { return setting; }
       function apply() {
         var p = pref();
         var dark = p === "dark" || (p !== "light" && mq.matches);
@@ -250,7 +253,8 @@
       }
       if (btn) btn.addEventListener("click", function () {
         var next = order[(order.indexOf(pref()) + 1) % order.length];
-        try { localStorage.setItem(KEY, next); } catch (e) {}
+        setting = next;
+        try { localStorage.setItem(KEY, next); } catch (e) { /* Session only. */ }
         apply();
       });
       mq.addEventListener("change", function () { if (pref() === "system") apply(); });
@@ -259,18 +263,21 @@
 
     // ---- Resolve the Download button to the latest standard build ----
     (function () {
-      var REPO = "yunusshaikh7/TSMIS-Reports-Exporter";
+      var REPO = "EagleBearerYS/TSMIS-Reports-Exporter";
       fetch("https://api.github.com/repos/" + REPO + "/releases/latest", {
         headers: { "Accept": "application/vnd.github+json" }
       })
         .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
         .then(function (rel) {
           var a = (rel.assets || []).find(function (x) { return /-win64\.zip$/.test(x.name); });
-          if (a) document.getElementById("dl").href = a.browser_download_url;
+          if (a && a.browser_download_url === "https://github.com/" + REPO +
+              "/releases/download/" + rel.tag_name + "/" + a.name) {
+            document.getElementById("dl").href = a.browser_download_url;
+          }
           if (rel.tag_name) {
             // textContent, not innerHTML: the tag comes from the API response
             var ver = document.getElementById("ver");
-            ver.textContent = "Latest release: ";
+            ver.textContent = "Windows 10 or 11 · Chrome or Edge · ";
             var b = document.createElement("b");
             b.textContent = rel.tag_name;
             ver.appendChild(b);

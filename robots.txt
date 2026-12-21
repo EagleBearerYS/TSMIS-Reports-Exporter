@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://yunusshaikh7.github.io/TSMIS-Reports-Exporter/sitemap.xml
+Sitemap: https://eaglebearerys.github.io/TSMIS-Reports-Exporter/sitemap.xml
