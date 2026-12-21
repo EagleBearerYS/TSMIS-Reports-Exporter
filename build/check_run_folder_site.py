@@ -322,7 +322,7 @@ def test_shipped_export():
             patch(exporter, "FAILURES_DIR", tmp / "_failures"),
             patch(exporter, "sync_playwright", lambda: _FakePW()),
             patch(exporter, "new_authed_browser",
-                  lambda _p, parallel=False: (_FakeBrowser(), None, _FakePage())),
+                  lambda _p, parallel=False, **_kw: (_FakeBrowser(), None, _FakePage())),
             patch(exporter, "navigate_with_auth", lambda *_a, **_k: None),
             patch(exporter, "require_signed_in", lambda *_a, **_k: None),
             patch(exporter, "require_site_params", lambda *_a, **_k: None),

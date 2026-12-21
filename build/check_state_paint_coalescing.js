@@ -121,7 +121,7 @@ check("body.busy also suppresses the row hover",
 // The three .fast-toggle greys stay in JS on purpose: only 3 of the 8 toggles
 // dim on lock, so a blanket ancestor rule would catch five that must not.
 check("the fast toggles are still greyed individually",
-      /\$\("batchFast"\)\.closest\("\.fast-toggle"\)\.classList\.toggle\("disabled", locked\)/
+      /\$\("batchFast"\)\.closest\("\.fast-toggle"\)\.classList\.toggle\("disabled", !fastAllowed\)/
         .test(renderSrc),
       "a blanket body.busy .fast-toggle rule would dim five toggles that must not");
 check("no blanket body.busy .fast-toggle rule slipped into the CSS",

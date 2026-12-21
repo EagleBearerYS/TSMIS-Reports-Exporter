@@ -24,34 +24,33 @@ IN ONE PARAGRAPH
 WHAT IT DOES NOT DO
   * No administrator / elevation. The .exe ships an "asInvoker" manifest -- it
     runs as the current user and never prompts for UAC.
-  * No installer, no system changes. It does not write to the registry, to
-    C:\Windows, to Program Files, or to any other user's profile. "Uninstall"
-    is deleting this folder.
+  * No installer. To remove the app, close it, keep any reports you need,
+    and delete the app folder. See DATA AND FILES for the separate data
+    folder used when the app folder is read-only.
   * No background presence. It installs no service, no scheduled task, no
     startup / Run-key entry, and no drivers. It runs only while its window is
     open.
-  * No telemetry. No analytics, crash-reporting service, license server, or
-    "phone home" of any kind. (All outbound traffic is listed below -- it is
-    only TSMIS and, for update checks, GitHub.)
+  * No telemetry, analytics, crash-reporting service or license server.
+    The app's outbound connections are listed below.
   * It does not collect the user's password. Sign-in happens in a normal
     browser window with full MFA; the app only keeps the resulting session,
     the same way a browser keeps you signed in. (See SAVED LOGIN.)
   * No inbound network service. Nothing listens for off-box connections. Two
     loopback-only (127.0.0.1) ports exist: the app's own window loads its
-    interface from a small page server inside the app (port 42001, open while
-    the app is open), and a short-lived debug port is used during interactive
-    Edge sign-in -- see BROWSER AUTOMATION.
+    interface from a small page server inside the app (port 42001 if free,
+    otherwise a port assigned by Windows). It serves only the window's files
+    while the app is open. Interactive Edge sign-in uses a short-lived debug
+    port -- see BROWSER AUTOMATION.
   * It does not scan, map, or probe the local network.
 
 
 NETWORK CONNECTIONS IT MAKES
   Outbound only, and only these:
 
-  1. The TSMIS site (tsmis.dot.ca.gov, or tsmis-dev.dot.ca.gov when the user
-     selects the development site in Settings) -- on every sign-in and export.
-     This is the whole point of the tool: load the report page and pull report
-     data using the user's Caltrans SSO session. (The page itself fetches its
-     data from a Caltrans intranet host.)
+  1. The TSMIS site (tsmis.dot.ca.gov, tsmis-dev.dot.ca.gov or a *.ca.gov
+     site configured in Settings) -- during sign-in, background access
+     checks, exports and optional website source capture. The report page
+     retrieves data from a Caltrans intranet host using the user's session.
   2. The Caltrans sign-in provider (the ArcGIS portal / Azure AD identity
      provider) -- during sign-in only. Standard OAuth/SAML: the same hosts a
      browser hits to log in to TSMIS by hand.
@@ -69,18 +68,16 @@ NETWORK CONNECTIONS IT MAKES
      csms_supporting_prod service on the same host. Read only. See
      OTHER PROGRAMS IT STARTS.
 
-  There are no other destinations. The tool honors the system proxy and works
-  through corporate TLS inspection, because its update check validates TLS
-  against the Windows certificate store -- not a private bundled CA list.
+  The update check uses the system proxy and Windows certificate store.
+  Browser and ArcGIS services may also make their own connections.
 
 
 DATA AND FILES
-  Everything the tool keeps lives in THIS folder (or, if this folder is
-  read-only, under %LOCALAPPDATA%\TSMIS Exporter). The only writes outside it
-  are short-lived scratch files in the user's %TEMP% while a comparison runs,
-  and files the user saves somewhere else on purpose through a Save dialog (a
-  comparison workbook, a support bundle, a different "Export Everything"
-  folder).
+  The app keeps its data in this folder or, if this folder is read-only,
+  under %LOCALAPPDATA%\TSMIS Exporter. Read-only copies for the same user
+  share that location. Some operations also use temporary files under
+  %TEMP% or a location the user chooses, such as an "Export Everything"
+  folder or a destination for a comparison workbook or support bundle.
 
   * output\        -- the PDF / Excel reports it produces, the combined and
     comparison workbooks, and run-report CSVs. This is the tool's product.
@@ -93,21 +90,27 @@ DATA AND FILES
     browser-automation driver (node.exe). Treat it as program files; it is
     not user data.
 
-  The reports never leave the PC on their own. The only outbound traffic is the
-  list in NETWORK CONNECTIONS above.
+  On this PC, a Windows named mutex prevents a second window from using the
+  same data folder. It clears automatically when the process exits.
+
+  Use a private local folder. A folder synchronized by OneDrive or another
+  service may copy reports and sign-in data to other devices. To distribute
+  the app, share the original release ZIP, never a used app folder.
 
 
-SAVED LOGIN (the one sensitive file)
-  After sign-in the tool stores the session -- browser cookies, a Playwright
-  "storage_state" file -- so the user need not log in every run.
-  * It is the SESSION, not the password. The password and MFA are entered in a
-    real browser window the tool never reads.
-  * It lives only in this user's app folder, protected by normal NTFS file
-    permissions. It is treated as a credential and is deliberately EXCLUDED
-    from the app's diagnostic "support bundle" (that zip carries logs and
-    settings only -- never the login or the browser profiles).
-  * At-rest encryption of this file (Windows DPAPI) is a planned hardening
-    item.
+SAVED LOGIN AND EDGE SIGN-IN
+  Two places can contain active session data. Keep both private.
+  * data\tsmis_auth.json holds a saved Playwright session in plaintext,
+    including cookies, when the browser allows a reusable sign-in.
+    Settings > Forget saved sign-in removes this file.
+  * data\edge_login_profile\ is the app's Microsoft Edge profile. On
+    managed PCs, the Windows account may sign in through Edge even after
+    the saved sign-in file is removed.
+  The app uses the Windows account's numeric security identifier (SID)
+  to request owner-only NTFS permissions on new sign-in profiles and on
+  the empty temporary file before writing a saved session. It logs any
+  failure and continues under the available permissions. The diagnostic
+  support bundle excludes the saved sign-in file and browser profiles.
 
 
 BROWSER AUTOMATION (two options that can look unusual, explained)
@@ -153,6 +156,7 @@ KNOWN: THE .EXE IS NOT CODE-SIGNED YET
 
 
 OTHER PROGRAMS IT STARTS
+  * Windows icacls.exe to set the permissions described above.
   * A web browser already on the PC (Google Chrome or Microsoft Edge), or the
     app's own Chromium where that variant is used -- to sign in and to export.
     It is driven by the bundled automation driver (node.exe under _internal\).
@@ -172,17 +176,18 @@ VERIFY IT YOURSELF
     every network call, file path, and browser flag described here is in it.
   * It is just a folder. Inspect _internal\, read the logs under data\logs\
     (plain text), and open the files in output\ directly.
-  * Watch it live. Resource Monitor / netstat will show the outbound
-    connections above and nothing else; Process Explorer will show it running
-    as the user, with no service and no driver.
+  * Resource Monitor or netstat can show live connections. Process Explorer
+    shows the app running as the signed-in user.
   * A second "TSMIS Exporter.exe" under the first is expected while a
     comparison or build runs. The app starts a copy of itself to do that work
     so its window stays responsive. It is the same program, running as the
     same user with the same files, and it exits when the job ends. If policy
     blocks an app from starting itself, nothing breaks: the job runs inside
     the main process instead and the log says so.
-  * The diagnostic "support bundle" the app can produce (logs + settings, no
-    credentials) is a quick way to see exactly what it has been doing.
+  * The support bundle contains diagnostics such as logs, selected settings,
+    run summaries, file names, paths and artifact metadata. The command-line
+    --evidence-dir option can add files from a folder the user specifies.
+    Review the ZIP before sharing. The app does not send it automatically.
 
 
 QUESTIONS

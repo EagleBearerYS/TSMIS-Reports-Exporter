@@ -162,7 +162,12 @@ The form (`#customReport`) ships in static HTML even signed out, so its presence
 
 ## 4. The layered sign-in ladder (headed login)
 
-Both `login.py:_run_login` (`login.py:71`) and `gui_worker.LoginWorker.run` (`gui_worker.py:1087`) implement the **same** ladder. They diverge only in I/O: console `print`/`input` vs. queue messages (`("log", …)`, `("login_open"/"login_saved"/"login_device_ok"/"login_failed"/"cancelled", …)`).
+The GUI and console differ. The desktop **Sign in** action opens the
+chosen Google Chrome or Built-in Chromium browser first. If neither opens, it
+tries the app's headed Edge profile. Browser close and Cancel can end the wait.
+The GUI's silent Edge check runs independently. Section 4.1 below describes
+the original console flow in `login.py`. The [current GUI flow](../auth-and-signin.md#4-the-layered-sign-in-strategy)
+lives in `gui_worker_env.LoginWorker`.
 
 ### 4.1 The order, and how the user's pick short-circuits it
 
@@ -170,11 +175,11 @@ Both `login.py:_run_login` (`login.py:71`) and `gui_worker.LoginWorker.run` (`gu
 
 | Step | Condition | Action | Code |
 |---|---|---|---|
-| 0 | `pref == "chrome"` | **skip everything**, go straight to `_run_standard_login` | `login.py:80` / `gui_worker.py:1100` |
-| 1 | `pref in (None, "msedge")` | `try_device_sso_login(p)` — fully silent | `login.py:90` / `gui_worker.py:1111` |
-| 2 | `"chromium" in BROWSER_CHANNELS and pref in (None, "chromium")` | headed Built-in Chromium (`channel="chromium"`) | `login.py:115` / `gui_worker.py:1135` |
-| 3 | (fall-through) | `_try_edge_persistent_login` → recapture chain | `login.py:129` / `gui_worker.py:1149` |
-| 4 | (fall-through) | `_run_standard_login` — Chrome, then any `launch_browser` channel | `login.py:154` / `gui_worker.py:1175` |
+| 0 | `pref == "chrome"` | **skip everything**, go straight to `_run_standard_login` | `login.py:80` |
+| 1 | `pref in (None, "msedge")` | `try_device_sso_login(p)` — fully silent | `login.py:90` |
+| 2 | `"chromium" in BROWSER_CHANNELS and pref in (None, "chromium")` | headed Built-in Chromium (`channel="chromium"`) | `login.py:115` |
+| 3 | (fall-through) | `_try_edge_persistent_login` → recapture chain | `login.py:129` |
+| 4 | (fall-through) | `_run_standard_login` — Chrome, then any `launch_browser` channel | `login.py:154` |
 
 **The Chrome short-circuit (step 0)** exists because the silent device sign-in is an Edge/Windows integration — Chrome never gets it, so trying it would just waste a profile-open. An explicit `chromium` pick skips the silent attempt too (step 1 is gated on `pref in (None, "msedge")`) but still uses the headed Chromium window at step 2.
 
@@ -190,7 +195,7 @@ The middle branch is the only place a silent capture is written. The third branc
 
 ### 4.3 Steps 3–4 — Edge recapture then Chrome
 
-After the recapture chain returns a state (`_try_edge_persistent_login`), it is **portability-validated before saving** (`login.py:136` / `gui_worker.py:1161`): portable → save; not-portable → log "device-bound, not saved" and fall to `_run_standard_login`. A `None` recapture also falls to Chrome. `_run_standard_login` (`login.py:194` / `gui_worker.py:1233`) tries `channel="chrome"` headed, and on launch failure calls `launch_browser(p, headless=False, …)` to resolve *any* drivable channel.
+After the recapture chain returns a state (`_try_edge_persistent_login`), it is **portability-validated before saving** (`login.py:136`): portable → save; not-portable → log "device-bound, not saved" and fall to `_run_standard_login`. A `None` recapture also falls to Chrome. `_run_standard_login` (`login.py:194` / `gui_worker.py:1233`) tries `channel="chrome"` headed, and on launch failure calls `launch_browser(p, headless=False, …)` to resolve *any* drivable channel.
 
 ---
 
@@ -227,7 +232,7 @@ A thin wrapper: opens the device context, returns `ctx.storage_state()`, and **a
 
 ## 6. The three-step Edge recapture chain
 
-`_try_edge_persistent_login` (`login.py:157` / `gui_worker.py:1182`) tries to extract a state from a *headed, interactive* managed-Edge sign-in. Managed Edge abandons Playwright's profile when it switches into a work profile mid-login, so capture is attempted three ways in order:
+`_try_edge_persistent_login` (`login.py:157`) tries to extract a state from a *headed, interactive* managed-Edge sign-in. Managed Edge abandons Playwright's profile when it switches into a work profile mid-login, so capture is attempted three ways in order:
 
 **Step 6.1 — live context** (`capture_storage_state_if_logged_in(ctx)`, `common.py:1188`)
 After the user signals done, check every open page in the launch context; if any `is_logged_in`, return `ctx.storage_state()`. Pages that aren't signed in are logged via `auth_state` for diagnostics.
@@ -268,30 +273,20 @@ return is_logged_in(page)                                    # did it ACTUALLY l
 
 ## 8. Device sign-in mode — `new_authed_browser` & `_recover`
 
-### 8.1 `new_authed_browser(p, parallel=False)` (`common.py:1464`)
+### 8.1 Browser selection and initial verification
 
-The engine's browser factory. Returns `(browser, context, page)`. Two branches:
+`session.new_authed_browser(p, parallel=False, *, saved_only=False, should_cancel=None)`
+returns the browser handle, context and page. In Edge mode the first two are
+the same persistent context. A probe pinned to a saved session and all parallel
+workers require `saved_only=True`, so a disappearing file cannot open a second
+persistent browser. A device-only fast run uses the serial engine.
 
-```
-try: require_valid_auth(); state = str(AUTH)
-except AuthError: state = None
-
-if state is None:                                   # DEVICE MODE
-    ctx, page = open_edge_device_context(p)         # raises AuthError if it can't sign in
-    return ctx, ctx, page                           # ← browser==context (same handle!)
-
-# SAVED-SESSION MODE
-browser = launch_browser(p, headless=True, parallel=parallel, args=_LNA_ARGS)
-ctx     = _new_app_context(browser, storage_state=state)
-page    = ctx.new_page()
-return browser, ctx, page
-```
-
-The **saved-vs-device branch** is the whole story:
-- Saved-session mode honors `parallel` (passed to `launch_browser` → `_parallel_candidates`, which avoids managed Edge for concurrent workers).
-- Device mode returns the persistent **context as the `browser` handle** (`return ctx, ctx, page`). The engine always calls `browser.close()` in its `finally` (`exporter.py:606-607`); for a persistent context that closes the whole browser. `parallel` is **moot** in device mode — it's single-browser by definition.
-
-`require_valid_auth` (`common.py:353`) validates *shape* only: file exists, parses as JSON, and is a dict with `cookies` and `origins` lists. `has_valid_auth` (`common.py:377`) is the swallow-the-AuthError wrapper backing the GUI dot and the engine's "no saved session" notice (`exporter.py:526`).
+`auth_nav.saved_login_status` checks readability, cookie and origin structure,
+definite expiry and rejection of that exact file at this target. These are local
+checks. `exporter._confirm_initial_signin` verifies the live page. Only a
+`SavedSignInError` before route work permits the single Edge retry in
+`ExportWorker._run_specs`. `AccessDeniedError` and `WrongSiteError` are
+preflight failures. See [export recovery](../auth-and-signin.md#6-export-sign-in-and-recovery).
 
 ### 8.2 `_recover` mid-run (`exporter.py:269`)
 
@@ -316,6 +311,12 @@ The TSMIS page fetches report data from an intranet host; Chromium's LNA check w
 ---
 
 ## 10. Concurrency rules
+
+The [automatic check](../auth-and-signin.md#4a-automatic-checks-and-foreground-work)
+has its own event and sequence. The foreground claim interrupts it on the
+first click for browser jobs. The worker owning Playwright closes the profile.
+The bridge never closes a foreign thread's browser. The Windows launcher
+serializes desktop windows using the same data root.
 
 1. **One persistent Edge profile = one open browser at a time.** `open_edge_device_context`, `capture_edge_login_state_from_profiles`, and `launch_edge_login_context` all open `EDGE_LOGIN_PROFILE_DIR`. Holding two concurrently → "profile already in use." The recapture chain enforces this by closing the live context *before* the headless profile reopen.
 2. **Device mode caps fast mode to 1 worker.** Because device mode is a single persistent-profile browser, real parallelism needs a *saved* file. The GUI greys the Fast-mode checkbox without one. (`new_authed_browser`'s `parallel` flag is ignored in the device branch.)
@@ -352,19 +353,14 @@ Outcome posting (`gui_worker.py:1312-1321`): `captured` → save + `login_saved`
 
 ---
 
-## 13. The two title-bar login chips (`gui_api._login_states`)
+## 13. GUI state
 
-`_login_states()` (`gui_api.py:231`) → snapshot key `logins`:
-```
-{"file":   {"valid": has_valid_auth(), "age_h": <hours or None>},
- "device": {"ok": self._device_ok, "primed": <profile dir non-empty>}}
-```
-- **Saved-login chip** = the file. `valid`/`age_h` from `has_valid_auth` + `_auth_file_age_hours` (`common.py:403`).
-- **Edge one-click chip** = the device path. `ok` = `_device_ok` (set True on `login_device_ok` at `gui_api.py:444`, and when a run signs itself in via device mode at `gui_api.py:585`). `primed` = `EDGE_LOGIN_PROFILE_DIR.is_dir() and any(iterdir())`.
-
-**Cheap stat calls only** — `_login_states` never *probes* the device path. Probing would open the persistent profile and risk the "already in use" failure; the device path is only ever proven by a real sign-in. Respect this when extending: the chips read disk state, they don't launch browsers.
-
----
+See [reading the sign-in status](../auth-and-signin.md#9-reading-the-sign-in-status)
+for the two indicators. `login_device_ok` follows a manual device-only sign-in.
+It records `manual` until a silent check succeeds. `signin_status` also
+updates the running browser count so a saved-file failure that hands off to
+Edge leaves one active browser. Each live result carries its own target.
+`_login_states` never opens the persistent profile.
 
 ## 14. Extension points & gotchas
 

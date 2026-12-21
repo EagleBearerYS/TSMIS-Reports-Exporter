@@ -4,14 +4,15 @@ Run in dev:   python scripts\\gui_main.py   (or "run app (GUI preview).bat")
 Packaged:     this is the PyInstaller entry (build.ps1 sets TSMIS_ENTRY here
               and TSMIS_CONSOLE=0 for a windowed app).
 
-The window is a pywebview (Edge WebView2) shell rendering scripts/ui/; all
-GUI logic lives in gui_api.py, and the browser/file work stays on the same
-gui_worker threads the engines have always used. The only bootstrap here is
-making the dev import paths work when run from source.
+gui_api.py runs the pywebview (Edge WebView2) window rendering scripts/ui/.
+Workers handle browser and file operations. This entry point handles the
+development import paths, update and diagnostic modes, and the per-folder
+window claim.
 """
 import logging
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -143,7 +144,8 @@ def _run_collect_evidence():
 
     try:
         import evidence
-        res = evidence.collect(extra_dir=_arg_value("--evidence-dir"), emit=emit)
+        extra_dir = _arg_value("--evidence-dir")
+        res = evidence.collect(extra_dir=extra_dir, emit=emit)
     except Exception as e:                       # collection must not crash the exe
         log.exception("evidence collection failed")
         msg = f"Evidence collection failed: {type(e).__name__}: {e}"
@@ -151,21 +153,66 @@ def _run_collect_evidence():
         _message_box(msg)
         return 1
     ok = bool(res.get("ok"))
-    _message_box(("Evidence bundle saved:\n" + res.get("path", "")
-                  + "\n\nSend it to the TSMIS maintainer. It has no saved login, "
-                    "profile, or report data.") if ok
-                 else ("Could not save the evidence bundle.\n" + res.get("message", "")))
+    if ok:
+        note = (" It may include files from the evidence folder you selected."
+                if extra_dir else "")
+        _message_box(f"Evidence bundle saved:\n{res.get('path', '')}\n\n"
+                     "Review the ZIP before sharing it. It contains diagnostic "
+                     f"details and local file names.{note}")
+    else:
+        _message_box("Could not save the evidence bundle.\n" + res.get("message", ""))
     return 0 if ok else 1
 
 
-def _message_box(text):
+def _message_box(text, flags=0x40):
     """Best-effort Windows message box (the windowed exe has no console). No-op
     where ctypes/user32 isn't available."""
     try:
         import ctypes
-        ctypes.windll.user32.MessageBoxW(0, str(text), "TSMIS Exporter", 0x40)
+        ctypes.windll.user32.MessageBoxW(0, str(text), "TSMIS Exporter", flags)
     except Exception:
         pass
+
+
+@contextmanager
+def _claim_window(data_root):
+    """Claim the data folder before a second GUI can touch its state.
+
+    CreateMutexW atomically creates OR opens a named kernel object. Its
+    existence suffices here. No waits, PID files or stale lock after a crash.
+    Read-only installs can share a fallback directory, so key on the resolved
+    data folder, never the exe path. The name carries no personal path data.
+    """
+    if sys.platform != "win32":  # Source-only, outside the Windows desktop app.
+        yield True
+        return
+    import ctypes
+    import hashlib
+    from ctypes import wintypes
+
+    root = os.path.normcase(os.path.realpath(data_root))
+    name = "Global\\TSMISExporter-" + hashlib.sha256(os.fsencode(root)).hexdigest()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    ctypes.set_last_error(0)
+    handle = kernel.CreateMutexW(None, False, name)
+    error = ctypes.get_last_error()
+    if not handle:
+        _message_box("Windows couldn't check whether TSMIS Exporter is already "
+                     "using this folder. Close any other copy and try again.\n\n"
+                     f"{ctypes.WinError(error)}", 0x10)
+        raise SystemExit(1)
+    if error == 183:  # ERROR_ALREADY_EXISTS
+        kernel.CloseHandle(handle)  # do not keep the claim alive during the dialog
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def main():
@@ -179,6 +226,24 @@ def main():
     if updater.SWAP_FLAG in sys.argv:
         updater.run_swap_mode(sys.argv)
 
+    if "--self-test" in sys.argv or "--collect-evidence" in sys.argv:
+        # Diagnostic modes run independently, without update housekeeping
+        # or the interactive window's claim.
+        _prepare_runtime()
+        raise SystemExit(_run_self_test() if "--self-test" in sys.argv
+                         else _run_collect_evidence())
+    from paths import DATA_ROOT
+    with _claim_window(DATA_ROOT) as first:
+        if not first:
+            _message_box("TSMIS Exporter is already open or starting. Look for "
+                         "its window on the taskbar.\n\nIf you just closed it, "
+                         "wait a few seconds and try again.")
+            return
+        _prepare_runtime()
+        _run_window()
+
+
+def _prepare_runtime():
     from logging_setup import setup_logging
     # No faulthandler here: it intercepts the CLR's routine first-chance
     # access violations (pythonnet/WebView2) and deadlocks the window -- see
@@ -186,18 +251,9 @@ def main():
     # excepthooks and the GuiApi method wrapper.
     setup_logging(enable_faulthandler=False, name="gui")
     _unblock_dotnet_assemblies()           # must run BEFORE the CLR loads
-    if "--self-test" in sys.argv:
-        # Packaging gate (build.ps1 -SelfTest): prove THIS exact exe imports every
-        # module + ui/ asset and runs every real code path, then exit before any
-        # real window. Update housekeeping below is skipped -- it mutates the
-        # install and is not a boot/import concern.
-        raise SystemExit(_run_self_test())
-    if "--collect-evidence" in sys.argv:
-        # Work-PC validation (P13): gather a credential-safe evidence bundle (logs,
-        # run reports, the self-test output, and any user-placed --evidence-dir files)
-        # and exit — no admin/cmd/scheduled tasks, never the saved login/profile/report
-        # data (RM05). Skip the update housekeeping below (not a collection concern).
-        raise SystemExit(_run_collect_evidence())
+
+
+def _run_window():
     try:
         # Finish any one-click update: drop the *.old bundle pieces the swap
         # helper couldn't delete while this (new) app was already starting,
@@ -228,18 +284,17 @@ def main():
     except ImportError as e:
         # Dev runs hit this when pywebview isn't installed yet; the packaged
         # app bundles it. Print for the console case, box for the windowed one.
-        msg = (f"The GUI could not start: a required component is missing "
-               f"({e.name or e}).\n\nRun \"1. setup (one time).bat\" "
-               f"(pip install -r requirements.txt) and try again.")
+        fix = ("Extract the full app folder from the release zip and try again."
+               if getattr(sys, "frozen", False) else
+               'Run "1. setup (one time).bat" (pip install -r requirements.txt) '
+               "and try again.")
+        msg = (f"The window could not open because a required component is missing "
+               f"({e.name or e}).\n\n{fix}")
         # A windowed PyInstaller exe has sys.stderr = None -- print() would
         # raise. Console (dev) runs still get the message text.
         if sys.stderr:
             print(msg, file=sys.stderr)
-        try:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(0, msg, "TSMIS Exporter", 0x10)
-        except Exception:
-            pass
+        _message_box(msg, 0x10)
         raise SystemExit(1)
     gui_api.run()
 

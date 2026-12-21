@@ -48,9 +48,8 @@ def _snapshot_endpoint(fn):
 
 def _task_endpoint(kind):
     """A js_api endpoint that RUNS UNDER the single-task gate (S3 / DUP-03):
-    wraps `_api_method`, claims `kind` via `self._claim_task_error` — B8's
-    background-check exclusion and the soft busy message live THERE, the one
-    enforcement point — and only then calls the body. The body hands the gate
+    wraps `_api_method`, claims `kind` via `self._claim_task_error` and only
+    then calls the body. Automatic checks never own this slot. The body hands the gate
     to a worker (via `self._gated_queue()`) or must `self._release_task()` on
     every early return. An endpoint that validates its INPUT before claiming
     keeps the explicit two-line claim instead (claim order is part of its

@@ -1,8 +1,11 @@
 # Comparison-perfection — plan to completion
 
-**This is the single "you are here" surface for the project.** Read this first. The old
-sprawl of status/handoff/reconciliation docs is retired to [archive/](archive/README.md);
-the living data ledgers are listed under [Reference](#reference) below.
+**The audit closed all 246 findings.** The last resolution was CMP-AUD-246 on
+2026-09-02, recorded in the [findings ledger](comparison-audit-findings.md).
+The timeline and phase chart below preserve the project's history.
+Use [comparison coverage](../../comparison-coverage.md) for current capabilities
+and remaining code, and [the roadmap](../../roadmap.md) for acceptance work.
+The [archive](archive/README.md) and [references](#reference) retain the evidence.
 
 ---
 

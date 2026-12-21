@@ -37,6 +37,7 @@ import webview
 import run_report
 import settings
 import updater
+from auth_nav import saved_login_status
 from gui_worker import ActiveEnvCheckWorker, CheckWorker, UpdateWorker
 from exporter_parallel import MAX_WORKERS, default_worker_count
 
@@ -44,13 +45,13 @@ from paths import LOG_DIR, OUTPUT_ROOT, WEBVIEW_PROFILE_DIR, list_output_days
 from version import APP_NAME, __version__
 from common import (
     BROWSER_CHANNELS, CHANNEL_LABELS, DATA_SOURCES, DATA_SOURCE_LABELS,
-    ENVIRONMENTS, ENVIRONMENT_LABELS, ROUTES, AuthError,
-    _auth_file_age_hours, clear_auth, get_site,
+    ENVIRONMENTS, ENVIRONMENT_LABELS, ROUTES,
+    _auth_file_age_hours, get_site,
     has_valid_auth, init_preferred_channel_from_settings,
-    require_valid_auth, set_preferred_channel, set_site,
+    set_preferred_channel, set_site,
 )
 from paths import EDGE_LOGIN_PROFILE_DIR
-from site_target import host_kind_for
+from site_target import host_kind_for, restore_gui_site
 from reports import (COMPARE_DISPLAY, COMPARE_GROUPS, COMPARE_KEYS, COMPARE_REPORTS,
                      CONSOLIDATE_DISPLAY, CONSOLIDATE_KEYS,
                      CONSOLIDATE_REPORTS, EXPORT_DISPLAY, EXPORT_ONLY_KEYS,
@@ -63,6 +64,7 @@ import job_host
 from gui_endpoint import _api_method, pick_path   # the shared js_api decorator + dialog unwrap
 import contract
 import gui_win32
+from gui_page_server import PageServer, PageServerError
 from task_coordinator import TaskCoordinator
 from gui_matrix import GuiMatrixMixin
 from gui_update import GuiUpdateMixin
@@ -122,33 +124,6 @@ def install_location_notes(data_root=None, exe_dir=None, frozen=None):
             "such as C:\\TSMIS.")
     return notes
 
-
-# How many connections the window's page server keeps waiting to be accepted.
-PAGE_SERVER_BACKLOG = 128
-
-
-def _widen_page_server_backlog():
-    """Let the page's opening burst of connections wait instead of being refused.
-
-    pywebview serves ui/ from a wsgiref server, and the page asks for its
-    stylesheet and twelve scripts six connections at a time. socketserver's
-    stock listen queue holds five, so whenever this process was a few
-    milliseconds late accepting the first of them — another thread holding the
-    interpreter on a cold start, during a job, under an on-access scan — the
-    sixth was refused outright (Chromium's net log: ERR_CONNECTION_REFUSED on
-    the page's sixth file, 2 ms after it was requested). That one script never
-    ran, the page came up half built, and nothing said why.
-
-    The queue length is read when the server starts listening, so it is set
-    here, at import, on the one class pywebview derives its server from:
-    every `webview.start` in this process (the app's and the packaged
-    self-test's) gets it. `check_page_server_backlog` holds the behaviour."""
-    from wsgiref.simple_server import WSGIServer
-    if WSGIServer.request_queue_size < PAGE_SERVER_BACKLOG:
-        WSGIServer.request_queue_size = PAGE_SERVER_BACKLOG
-
-
-_widen_page_server_backlog()
 
 class _StampedQueue:
     """Wraps the worker->GUI message queue to tag each TERMINAL message with the claim
@@ -297,6 +272,7 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
             contract.Msg.PREVIEW_SHOT: self._on_preview_shot,
             contract.Msg.ENV_SHOT: self._on_env_shot,
             contract.Msg.ENV_ACCESS: self._on_env_access,
+            contract.Msg.SIGNIN_STATUS: self._on_signin_status,
             contract.Msg.ENV_ACCESS_DONE: self._on_env_scan_done,
             contract.Msg.ACTIVE_ENV_DONE: self._on_active_env_done,
             contract.Msg.RESET_DONE: self._on_reset_done,
@@ -326,10 +302,16 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
         self._active_check = False
         self._active_check_seq = 0
         self._active_check_supersede = threading.Event()
+        self._active_worker = None
+        self._selected_checked = False
+        self._pending_check = None
+        self._selected_site = get_site()   # batch jobs temporarily change get_site()
+        self._signin_results = {}          # advisory, for this selection only
+        self._saved_state = "missing"
+        self._closing = False
         self._fast_run = False       # running export is fast mode (Skip is off)
         self._authed = False
         self._device_ok = False      # silent device sign-in proven to work
-        self._device_signin_reason = None   # M1-E/G6: last device sign-in failure reason
         self._login_phase = None     # None|starting|open|saving|cancelling
         self._auth_dot = "unknown"
         self._auth_text = "Checking session…"
@@ -377,6 +359,7 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
         self._update = {"phase": "idle"}
         self._update_info = None
 
+        self._last_export_target = None
         self._last_results = []      # [(spec, RunResult), ...] of the last export
         self._last_summary = None    # JSON-safe completion summary (persistent card)
         self._last_batch_outcome = None   # {completion, artifact} of the last batch (run_ended)
@@ -514,7 +497,7 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
                 "auth_dot": self._auth_dot,
                 "auth_text": self._auth_text,
                 "login_phase": self._login_phase,
-                "login_label": "Re-login" if self._authed else "Log in",
+                "login_label": "Sign in again" if self._authed else "Sign in",
                 "checks": {k: dict(v) for k, v in self._checks.items()},
                 "checks_running": self._checks_running,
                 "days": days,
@@ -551,20 +534,70 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
         (the persistent Edge sign-in profile — `primed` means the profile
         exists from a past headed Edge sign-in, `ok` means a silent sign-in
         actually worked this session). Cheap stat calls only."""
-        valid = has_valid_auth()
-        age = _auth_file_age_hours() if valid else None
+        age = _auth_file_age_hours()
+        live = self._active_check and not self._active_check_supersede.is_set()
+        checking = ("device" if getattr(self._active_worker, "device", False)
+                    else "file") if live else None
+        return {"file": {"valid": self._authed, "status": self._saved_state,
+                         "age_h": round(max(age, 0), 1) if age is not None else None,
+                         **self._signin_results.get("file", {})},
+                "device": {"ok": self._device_ok, "primed": self._edge_primed(),
+                           **self._signin_results.get("device", {})},
+                "checking": None if self._selected_checked else checking,
+                "scan_all": bool(live and getattr(self._active_worker, "scan_all", False))}
+
+    @staticmethod
+    def _edge_primed():
         try:
-            primed = EDGE_LOGIN_PROFILE_DIR.is_dir() and any(
-                EDGE_LOGIN_PROFILE_DIR.iterdir())
-        except OSError:
-            primed = False
-        return {"file": {"valid": valid,
-                         "age_h": round(age, 1) if age is not None else None},
-                # M1-E/G6: `reason` is the last device sign-in failure (or None),
-                # so the Edge one-click chip explains a dark chip instead of
-                # leaving the user guessing.
-                "device": {"ok": self._device_ok, "primed": primed,
-                           "reason": self._device_signin_reason}}
+            return EDGE_LOGIN_PROFILE_DIR.is_dir() and any(EDGE_LOGIN_PROFILE_DIR.iterdir())
+        except OSError as exc:
+            log.info("Edge profile check failed (%s: %s)", type(exc).__name__, exc)
+            return False
+
+    def _site_changed(self):
+        """Forget any proof tied to the old target. Caller holds the lock."""
+        self._interrupt_check()
+        self._selected_site = get_site()
+        self._signin_results.clear()
+        self._device_ok = False
+        self._refresh_auth()
+
+    def _record_signin(self, method, outcome):
+        # Keep only the typed verdict and check time. Neither raw exceptions
+        # nor page content belong in the window's sign-in status.
+        self._signin_results[method] = {"result": outcome, "checked_at": time.strftime("%H:%M")}
+        if method == "device":
+            self._device_ok = outcome in ("ok", "listed", "reports_off", "no_reports", "unverified")
+
+    def _clear_stale_access(self, method, status):
+        """A failed browser launch or sign-in may have no report-list result.
+        Retire contradictory evidence for this path, preserving proof for an
+        independent method. A full scan can supply a new detailed verdict."""
+        key = "-".join(self._selected_site)
+        last = self._env_access.get(key)
+        if not last:
+            return
+        previous_method = last.get("method", "file" if self._authed else "device")
+        if previous_method != method:
+            return
+        failures = {"denied", "wrong_site", "unreachable", "no_signin", "error"}
+        if status in failures or last.get("status") in failures:
+            self._env_access.pop(key, None)
+
+    def _on_signin_status(self, payload):
+        site, method, status, workers = payload
+        with self._lock:
+            # Actual browser count can change between batch environments.
+            self._fast_run = workers > 1
+            show_workers = self._task in ("export", "batch") or self._matrix_export_running()
+            if tuple(site) == self._selected_site:
+                if status != "trying":
+                    self._clear_stale_access(method, status)
+                    self._record_signin(method, status)
+                self._refresh_auth()
+        if show_workers:
+            self._emit({"t": "worker_count", "workers": workers})
+        self._push_state()
 
     def _export_browser_view(self):
         """What will actually do the exporting right now, for the title-bar
@@ -589,11 +622,11 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
             cls = next((ch for ch in BROWSER_CHANNELS if _probe(ch) == "ok"), cls)
         cls_label = CHANNEL_LABELS.get(cls, cls)
         if self._authed:
-            normal, dot = f"{cls_label} · saved login", "ok"
+            normal, dot = f"{cls_label} · saved sign-in", self._auth_dot
         elif self._device_ok:
             normal, dot = "Microsoft Edge · one-click", "ok"
         else:
-            normal, dot = "sign in to export", "warn"
+            normal, dot = "Microsoft Edge · automatic sign-in", "unknown"
         try:
             workers = settings.get("fast_workers")
         except Exception:
@@ -664,6 +697,9 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
         # Unblock any worker so it can exit cleanly (same as the Tk _on_close).
         ui_log.info("window closed by user%s",
                     f" (task {self._task!r} still running)" if self._task else "")
+        with self._lock:
+            self._closing = True
+            self._interrupt_check()
         self.cancel_event.set()
         self.login_cancel.set()
         self.login_done.set()
@@ -675,19 +711,16 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
 
     def _refresh_auth(self):
         with self._lock:
-            try:
-                require_valid_auth()
-                self._authed = True
-                self._auth_dot, self._auth_text = "ok", "Session ready"
-            except AuthError:
-                self._authed = False
-                if self._device_ok:
-                    # No saved file, but this PC signs exports in by itself
-                    # (device sign-in mode) -- a ready state, not a problem.
-                    self._auth_dot = "ok"
-                    self._auth_text = "Automatic sign-in ready (no saved login needed)"
-                else:
-                    self._auth_dot, self._auth_text = "bad", "No saved login — click Log in"
+            self._saved_state = saved_login_status(self._selected_site)
+            self._authed = self._saved_state == "saved"
+            # Actual verification is carried separately in logins. A
+            # readable storage file alone cannot prove access to the site.
+            if self._authed:
+                self._auth_dot, self._auth_text = "unknown", "Saved sign-in"
+            elif self._device_ok:
+                self._auth_dot, self._auth_text = "ok", "Edge verified"
+            else:
+                self._auth_dot, self._auth_text = "unknown", "No saved sign-in"
 
     def _set_dot(self, state, text):
         with self._lock:
@@ -799,38 +832,46 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
 
     def _on_login_open(self, payload):
         with self._lock:
+            if self.login_cancel.is_set():
+                return
             self._login_phase = "open"
         self._set_dot("busy", "Waiting — finish sign-in in the browser")
         self._emit_log("Browser opened. Complete sign-in (SSO + MFA), then click "
-                       "‘I've finished logging in’.")
+                       "‘I've signed in’.")
         self._push_state()
 
     def _on_login_saved(self, payload):
-        self._emit_log("Session saved.")
-        self._refresh_auth()
+        self._emit_log("Sign-in saved. Fast mode is available.")
+        with self._lock:
+            self._signin_results.pop("file", None)
+            self._env_access.clear()
         self._end_task()
         self._maybe_autoscan("login")
 
     def _on_login_device_ok(self, payload):
-        # Silent device sign-in works, but the session is device-bound so no file
-        # was saved (and none is needed): each export signs itself in.
+        # A headed session proves interactive access, not silent reuse.
+        # The subsequent check can establish whether Edge works on its own.
         with self._lock:
-            self._device_ok = True
-        self._emit_log("This PC signs in automatically (Microsoft Edge + your "
-                       "Windows account). Nothing to save — exports will sign "
-                       "themselves in.")
+            self._record_signin("device", "manual")
+            self._env_access.clear()
+        self._emit_log("You signed in with Edge. This session could not be saved for fast "
+                       "mode. Use Check Edge sign-in to test automatic access.")
         self._refresh_auth()
         self._end_task()
         self._maybe_autoscan("login")
 
     def _on_login_failed(self, payload):
-        self._emit_log("Login wasn't completed — no new session was saved.")
+        if payload:
+            self._emit_log(payload)
+            self._emit_modal("info", "Session could not be saved", payload)
+            self._end_task()
+            return
+        self._emit_log("Sign-in wasn't completed — no new session was saved.")
         self._emit_modal(
-            "info", "Login not completed",
+            "info", "Sign-in not completed",
             "It doesn't look like you finished signing in, so no session was saved.\n\n"
-            "Click 'Log in' and complete sign-in until the TSMIS report page loads — "
-            "then either click “I've finished logging in” or just close the "
-            "browser window, and your session will be saved.")
+            "Choose ‘Sign in’ and complete sign-in until the TSMIS report page loads — "
+            "then click “I've signed in” in this window.")
         self._refresh_auth()
         self._end_task()
 
@@ -847,8 +888,18 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
         self._end_task()
 
     def _end_task(self):
+        # Browser/auth failures and a cancel before launch also leave a saved
+        # batch. Offer Resume immediately, while we still own the task gate.
+        resume = self._pending_batch() if self._task == "batch" else None
         with self._lock:
             ended = self._task            # capture the kind before clearing it
+            if ended == "batch":
+                self._batch_resume = resume
+            elif ended == "envscan":
+                # Also covers cancellation or launch failure during handoff,
+                # before EnvScanWorker could send its own terminal message.
+                self._env_access = {k: v for k, v in self._env_access.items()
+                                    if v.get("status") != "checking"}
             self._fast_run = False
             self._login_phase = None
             self._export_worker = None
@@ -898,35 +949,71 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
     # task gate) has nothing to collide with.
     _LOCAL_TASKS = frozenset({"consolidate", "compare", "validate"})
 
-    def _claim_task_error(self, name, needs_browser=None):
-        """Claim the single task slot, or return WHY it can't be claimed
-        (None on success). The quiet background env check deliberately does NOT
-        hold the task gate (that would lock the whole UI for its ~20-60 s on
-        every device-mode app start) — but it DOES hold the single-instance
-        Edge sign-in profile, so a user task launched mid-check used to fail
-        with a bare browser-launch error (the one-way exclusion, B8). Now the
-        user gets a soft busy message and the check is SUPERSEDED so a retry a
-        few seconds later wins.
+    def _interrupt_check(self):
+        """Supersede only background work. Never touch the user's Stop event."""
+        self._pending_check = None
+        if self._active_check:
+            self._active_check_supersede.set()
 
-        That exclusion is about the BROWSER, so it applies only to tasks that
-        use one. A consolidation, a comparison or a validation run touches no
-        browser and no sign-in profile, and used to be turned away with "try
-        again in a few seconds" for up to a minute after every launch and every
-        site switch for no reason. `needs_browser` overrides the kind's default
-        for the one local-named task that does drive a browser (the website
-        source capture)."""
+    def _claim_task_error(self, name, needs_browser=None):
+        """Only a real user task can hold the gate. A check yields on the
+        first click, and local jobs can run alongside it unchanged."""
         if needs_browser is None:
             needs_browser = name not in self._LOCAL_TASKS
         with self._lock:
-            active = self._active_check and needs_browser
-        if active:
-            self._active_check_supersede.set()
-            log.info("claim %s deferred: background env check running "
-                     "(superseding it)", name)
-            return {"error": "Checking the sign-in status in the background — try again in a few seconds."}
-        if not self._try_claim_task(name):
-            return {"error": "A task is already running."}
+            if not self._try_claim_task(name):
+                return {"error": "A task is already running."}
+            if needs_browser:
+                self._interrupt_check()
         return None
+
+    def _start_browser_worker(self, worker, *, exclusive=False):
+        """Accept the user's job immediately. Saved-session probes have their
+        own browser. Only a persistent Edge profile (or a maintenance operation
+        on browser files) needs a handoff, always off the bridge/pump thread."""
+        with self._lock:
+            self._interrupt_check()
+            probe = self._active_worker
+            epoch = self._coord.current_epoch()
+        q = self._gated_queue()
+        cancel = (self.login_cancel if self._task == "login" else
+                  self.cancel_event if self._task in contract.CANCELLABLE else None)
+
+        def start():
+            try:
+                if not self._closing and self._coord.is_live(epoch):
+                    if cancel and cancel.is_set():
+                        q.put(("cancelled", None))
+                    else:
+                        worker.start()
+            except Exception:
+                log.exception("could not start browser worker")
+                q.put(("error", ("general", "The browser could not start. Please try again.")))
+
+        if probe is None or (not exclusive and not probe.device) or not probe.is_alive():
+            start()
+            return
+
+        def handoff():
+            deadline = time.monotonic() + 45
+            while probe.is_alive():
+                if self._closing or not self._coord.is_live(epoch):
+                    return
+                if cancel and cancel.is_set():
+                    q.put(("cancelled", None))
+                    return
+                if time.monotonic() >= deadline:
+                    q.put(("error", ("general", "The previous browser did not close. "
+                                     "Restart the app before trying again.")))
+                    return
+                probe.join(0.1)  # close on the owning Playwright thread
+            start()
+
+        try:
+            threading.Thread(target=handoff, name="browser-handoff", daemon=True).start()
+        except RuntimeError:
+            log.exception("could not schedule browser handoff")
+            q.put(("error", ("general", "Could not start the browser.")))
 
     def _release_task(self):
         """Drop a slot claimed by _try_claim_task before a worker actually
@@ -1011,9 +1098,6 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
         if len(results) > 1:
             self._emit_log(f"All reports done — total saved {total_saved}, "
                            f"total failed {total_failed}.")
-        with self._lock:
-            if not self._authed:
-                self._device_ok = True   # the run signed itself in (device sign-in mode)
         self._flash_taskbar()
         self._end_task()
 
@@ -1170,93 +1254,67 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
         self._push_state()
         # Browsers are probed and the saved login (if any) is known: the right
         # moment for the automatic environment check.
-        self._maybe_autoscan("startup")
-        # Also kick the quiet single-combo check for the SELECTED env — lights
-        # the Edge one-click chip and fills this env's report flags. Credential-
-        # gated, so it's a no-op for a brand-new user with nothing set up.
-        self._maybe_active_env_check("startup")
+        if not self._maybe_autoscan("startup"):
+            self._maybe_active_env_check("startup")
 
     def _maybe_autoscan(self, reason):
-        """Start the env-access scan unprompted — once per session, only when
-        a login is available (a no-login scan would just log six failures at
-        every launch), never preempting other work, and only when the matching
-        Settings toggle allows it. The trigger has its own toggle: after app
-        start vs after a sign-in (the start one is off by default)."""
-        key = ("env_check_after_start" if reason == "startup"
-               else "env_check_after_signin")
-        try:
-            if not settings.get(key):
-                return
-        except Exception as e:
-            log.info("autoscan skipped: settings unreadable (%s: %s)",
-                     type(e).__name__, str(e).splitlines()[0] if str(e) else "")
-            return
-        with self._lock:
-            if self._task or self._env_access:
-                return
-            if not (self._authed or self._device_ok):
-                return
-        log.info("env scan: automatic start (%s)", reason)
-        self._emit_log("Checking access to all environments in the background "
-                       "(automatic — turn off in Settings)…")
-        self.check_environments()
+        """The optional six-site pass uses the same advisory worker as a
+        selected-site check. Only the explicit Settings button owns a task."""
+        key = "env_check_after_start" if reason == "startup" else "env_check_after_signin"
+        if not settings.get(key):
+            return False
+        return self._maybe_active_env_check(reason, scan_all=True)
 
-    def _maybe_active_env_check(self, reason):
-        """Quietly check the CURRENTLY selected env in the background (app start
-        + env switch): prove Edge one-click / device sign-in (lights the chip)
-        and refresh that env's report availability (the Export-tab + matrix
-        flags). Runs only when a credential path likely exists — a saved login
-        OR the Edge profile is primed — so brand-new users trigger no pointless
-        network hits, and NEVER while another task or check is running (it must
-        not touch the single-task gate, and the Edge profile opens one at a time).
-        Quiet on every failure."""
-        try:
-            primed = (EDGE_LOGIN_PROFILE_DIR.is_dir()
-                      and any(EDGE_LOGIN_PROFILE_DIR.iterdir()))
-        except OSError:
-            primed = False
-        if not (has_valid_auth() or primed):
-            return
-        src, env = get_site()
+    def _maybe_active_env_check(self, reason, *, scan_all=False):
         with self._lock:
-            if self._task or self._active_check:
-                return
-            self._active_check = True
+            if self._closing or self._task:
+                return False
+            device = reason == "retry" or (reason != "saved" and not has_valid_auth())
+            if device and reason != "retry" and not (self._device_ok or self._edge_primed()):
+                return False
+            if self._active_check:
+                if reason != "startup":
+                    # Rapid switches coalesce to the newest selection. Never
+                    # clear a cancellation event still owned by a prior check.
+                    self._active_check_supersede.set()
+                    self._pending_check = (reason, scan_all)
+                return True
+            src, env = self._selected_site
             self._active_check_seq += 1
-            seq = self._active_check_seq
-            self._active_check_supersede.clear()
-        log.info("active env check: %s (%s-%s)", reason, src, env)
-        # The check itself stays quiet about FAILURES, but the fact that it is
-        # running must be visible: it holds the single-task gate, so a click
-        # during it is refused ("try again in a few seconds") with no on-screen
-        # reason for the wait. Naming it when it starts makes that wait legible.
-        self._emit_log("Checking the saved sign-in in the background — "
-                       "sign-in, verify and exports wait for this to finish.")
-        ActiveEnvCheckWorker(self._q, src, env, seq,
-                             supersede=self._active_check_supersede).start()
+            self._active_check_supersede = threading.Event()
+            self._active_worker = ActiveEnvCheckWorker(
+                self._q, src, env, self._active_check_seq,
+                supersede=self._active_check_supersede, device=device, scan_all=scan_all)
+            self._active_check = True
+            self._selected_checked = False
+            log.info("automatic check: %s (%s-%s, device=%s, all=%s)", reason, src, env,
+                     device, scan_all)
+            try:
+                self._active_worker.start()
+            except Exception:
+                self._active_check = False
+                self._active_worker = None
+                log.exception("background sign-in check could not start")
+                return False
+        self._push_state()
+        return True
+
+    @_api_method
+    def check_saved_signin(self):
+        """Recheck the saved method without taking the task slot."""
+        with self._lock:
+            if not has_valid_auth():
+                self._refresh_auth()
+                return {"error": "No usable saved sign-in. Choose Sign in to save one."}
+        if not self._maybe_active_env_check("saved"):
+            return {"error": "Finish the current task before checking the saved sign-in."}
+        return {"ok": True}
 
     @_api_method
     def retry_edge_signin(self):
-        """User-driven 'Retry Edge sign-in' (M1-E): re-run the SILENT device-SSO
-        check on demand — the same path the startup check uses. This is the remedy
-        when the saved device session expired: it refreshes the Azure session from
-        the still-primed Edge profile WITHOUT a headed sign-in. Needs the Edge
-        profile primed (a past headed Edge sign-in) or a saved login; otherwise it
-        points the user at 'Log in' first. The result updates the Edge chip."""
-        with self._lock:
-            if self._task or self._active_check:
-                return {"error": "A sign-in check is already running — "
-                                 "give it a moment."}
-        try:
-            primed = (EDGE_LOGIN_PROFILE_DIR.is_dir()
-                      and any(EDGE_LOGIN_PROFILE_DIR.iterdir()))
-        except OSError:  # silent-ok: an unreadable profile dir simply reads as not-primed (the retry then points the user at Log in)
-            primed = False
-        if not (primed or has_valid_auth()):
-            return {"error": "No Edge sign-in profile yet — click “Log in” once to "
-                             "sign in with Edge, then Retry refreshes it silently."}
-        self._emit_log("Retrying Edge sign-in…")
-        self._maybe_active_env_check("retry")
+        """Always try the persistent Edge profile, even with a saved file."""
+        if not self._maybe_active_env_check("retry"):
+            return {"error": "Finish the current task before checking Edge."}
         return {"ok": True}
 
     @staticmethod
@@ -1283,33 +1341,26 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
                 "task — the saved sign-in was not re-checked.")
 
     def _on_active_env_done(self, payload):
-        """The quiet active-env check finished. Drop a stale result (a newer env
-        switch bumped the seq and owns the flag); otherwise clear the flag, light
-        the Edge one-click chip when sign-in worked via device mode, and refresh
-        the matrix env flags."""
-        via_device = False
         with self._lock:
-            if payload.get("seq") != self._active_check_seq:
-                return                  # superseded; the newer check owns the flag
+            if not self._active_check or payload.get("seq") != self._active_check_seq:
+                return
+            yielded = self._active_check_supersede.is_set()
             self._active_check = False
-            if payload.get("via_device"):
-                self._device_ok = True
-                via_device = True
-                self._device_signin_reason = None      # succeeded — clear any prior reason
-            elif not payload.get("signed_in") and not payload.get("had_file"):
-                # A device (no saved file) attempt that DIDN'T sign in — remember
-                # why so the Edge one-click chip can say so (M1-E/G6).
-                self._device_signin_reason = payload.get("reason")
-        # Close the loop on the "waiting for this" line above, so the gate is
-        # visibly released — and SAY WHAT HAPPENED. Announcing that a check ran
-        # without saying whether the saved sign-in works withheld the one fact
-        # the line exists to deliver. The payload already carries it, so this
-        # states the outcome in ONE line and leaves the detail in the log file.
-        self._emit_log(self._active_env_outcome(payload))
-        if via_device:
-            self._refresh_auth()
+            self._active_worker = None
+            pending, self._pending_check = self._pending_check, None
+            if not yielded:
+                path = "file" if payload.get("had_file") else "device"
+                status = payload.get("status", "error")
+                if not self._selected_checked:
+                    self._clear_stale_access(path, status)
+                self._record_signin(path, status)
+                self._refresh_auth()
+        if pending and self._maybe_active_env_check(pending[0], scan_all=pending[1]):
+            return
+        if not yielded:
+            self._emit_log(self._active_env_outcome(payload))
+            self._emit({"t": "matrix_refresh"})
         self._push_state()
-        self._emit({"t": "matrix_refresh"})   # re-overlay the matrix env flags
 
     def _on_update_status(self, payload):
         """UpdateWorker's whole-state posts. `manual` (user clicked) decides
@@ -1393,15 +1444,11 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
         # _end_task then continues the retained local jobs. The user fixes the cause +
         # re-queues the exports.
         with self._lock:
-            if kind == "auth":
-                self._authed = False
             was_matrix = self._current_job is not None
             cleared = retained = 0
             if was_matrix:
                 cleared, retained = self._coord.drop_matching(
                     self._matrix_job_needs_auth)
-        if kind == "auth":
-            clear_auth()
         if cleared:
             self._emit_log(f"Cleared {cleared} queued re-export job(s) that need sign-in "
                            "— fix the problem above, then re-queue them.")
@@ -1409,9 +1456,10 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
             self._emit_log(f"Kept {retained} queued local comparison/evidence job(s) — "
                            "they don't need sign-in and will continue.")
         if kind == "auth":
-            self._set_dot("bad", "No saved login — click Log in")
-            self._emit_modal("warning", "Login needed",
-                             f"{message}\n\nClick 'Log in' to sign in again.")
+            self._emit_modal("warning", "Sign in to continue",
+                             f"{message}\n\nChoose Sign in, then start the export again. "
+                             "Existing route files are checked before downloading. "
+                             "Local comparisons need no sign-in.")
         else:
             self._set_dot("bad", "Error")
             self._emit_modal("error", "Error",
@@ -1438,6 +1486,8 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
     def get_initial_state(self):
         if not self._started:
             self._started = True
+            restore_gui_site()
+            self._selected_site = get_site()
             self._refresh_auth()
             self._start_checks_locked()
             self._start_update_check()       # quiet unless an update exists
@@ -1513,14 +1563,23 @@ class GuiApi(GuiExportMixin, GuiAuthMixin, GuiCompareMixin,
 
     @_api_method
     def set_site(self, source, environment):
-        # Safe even while the env scan runs: scanner threads pin their own
-        # targets via common.set_thread_site and never touch this selection.
-        set_site(source=source, environment=environment)
-        src, env = get_site()
-        self._emit_log(f"Site set to {DATA_SOURCE_LABELS[src]} / {ENVIRONMENT_LABELS[env]} "
-                       "(used by the next sign-in or export).")
-        # Quietly re-check the newly selected env in the background (proves
-        # one-click here + refreshes this env's report flags). Credential-gated.
+        with self._lock:
+            if self._task:
+                return {"error": "The export selection is in use. Wait for the current task to finish."}
+            if source not in DATA_SOURCES or environment not in ENVIRONMENTS:
+                return {"error": "Choose a listed data source and environment."}
+            # Persist only an explicit choice. Batch and matrix workers use
+            # set_site directly to retarget a single step and then restore it.
+            try:
+                settings.set_site_selection(source, environment)
+            except OSError as exc:
+                log.warning("site: could not save selection (%s: %s)", type(exc).__name__, exc)
+                return {"error": "Could not save this selection. Check that the data folder is writable."}
+            set_site(source, environment)
+            self._site_changed()
+        self._emit_log(f"Export selection saved: {DATA_SOURCE_LABELS[source]} / "
+                       f"{ENVIRONMENT_LABELS[environment]}.")
+        self._push_state()
         self._maybe_active_env_check("site_switch")
         return {"ok": True}
 
@@ -1684,8 +1743,15 @@ def run():
     log.info("starting webview (window %dx%d, ui=%s, profile=%s%s)",
              width, height, index, WEBVIEW_PROFILE_DIR, ", debug" if debug else "")
     try:
-        webview.start(gui="edgechromium", debug=debug,
+        webview.start(gui="edgechromium", debug=debug, server=PageServer,
                       private_mode=False, storage_path=str(WEBVIEW_PROFILE_DIR))
+    except PageServerError as e:
+        log.critical("local window server failed to start", exc_info=True)
+        _fatal_box("The app could not open a local connection for its window. "
+                   "Please try again. If this continues, ask IT to check whether "
+                   "the app can listen on 127.0.0.1 on this PC.\n\n"
+                   f"Details: {e}\nLog file: {LOG_DIR}")
+        raise SystemExit(1)
     except Exception as e:
         # Most likely causes: the WebView2 runtime is missing (ships with
         # Windows 10/11 and Edge), or the app folder came from a downloaded

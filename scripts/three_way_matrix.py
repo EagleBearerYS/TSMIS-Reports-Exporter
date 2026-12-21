@@ -108,7 +108,7 @@ def _results_path():
 
 def load_results():
     """{"<run>|<row>": {built_at_mtime, completion, input_fingerprint,
-    source_identities, producer_versions}} — what each cell was built from."""
+    source_identities, counts_generation, producer_versions}} — what each cell was built from."""
     p = output_state.named_read_file(tw_root(), _RESULTS_FILE)
     try:
         with open(p, encoding="utf-8") as f:
@@ -123,10 +123,11 @@ def load_results():
 
 
 def record_result(date, source, row_key, built_at_mtime, completion,
-                  input_fingerprint, source_identities, commit_guard=None):
+                  input_fingerprint, source_identities, counts_generation, commit_guard=None):
     data = load_results()
     data[f"{day_folder_name(date, source)}|{row_key}"] = {
         "built_at_mtime": built_at_mtime, "completion": completion,
+        "counts_generation": counts_generation,
         "input_fingerprint": input_fingerprint,
         "source_identities": source_identities or {},
         "producer_versions": matrix.producer_identity(),
@@ -213,14 +214,20 @@ def cell_state(out_path, sources, rec, fp_folders=()):
     st.pop("verdict", None)
     st.pop("diff_cells", None)
     st.pop("one_sided", None)
-    counts = three_way.read_counts(out_path) if st["built"] else None
-    if st["built"] and counts is None:
-        st["stale"], st["reason"] = True, "outcome_missing"
-    if counts is not None:
-        st["three_way"] = _counts_view(counts)
-        st["completion"] = counts.completion
-        if not st["stale"] and counts.completion != "complete":
-            st["stale"], st["reason"] = True, "partial"
+    if not st["built"]:
+        return st
+    generation = consolidation_meta.cached_counts_generation(rec, st["mtime"])
+    if generation is None:
+        st.update(stale=True, reason="cache_missing_or_mismatched", completion=None)
+        return st
+    counts = three_way.read_counts(out_path, generation=generation)
+    if counts is None or counts.completion != rec.get("completion"):
+        st.update(stale=True, reason="outcome_missing", completion=None)
+        return st
+    st["three_way"] = _counts_view(counts)
+    st["completion"] = counts.completion
+    if not st["stale"] and counts.completion != "complete":
+        st["stale"], st["reason"] = True, "partial"
     return st
 
 
@@ -229,8 +236,8 @@ def cell_state(out_path, sources, rec, fp_folders=()):
 # --------------------------------------------------------------------------- #
 def tw_matrix_snapshot(source, days, hidden=None, row_order=None, tsn_files=None,
                        dest=None, now=None, today=None, library=None):
-    """Full render model for the three-way matrix. Pure stat — counts come from
-    each workbook's sidecar, no workbook opened. `library` is the ArcGIS reports
+    """Full render model for the three-way matrix. Counts come from each
+    workbook's content-bound sidecar. `library` is the ArcGIS reports
     library (the drop + every report's build), as the Reports-vs-ArcGIS matrix
     reads it."""
     import tsn_library                              # lazy: canonical selections
@@ -398,5 +405,6 @@ def build_cell(source, date, row_key, dest, events, tsn_files=None,
                       result.completion,
                       matrix._fingerprint_for_record(fp_before, (export_dir,),
                                                      out_path.name, events),
-                      identities, commit_guard=guard)
+                      identities, result.producer_extra["counts_generation"],
+                      commit_guard=guard)
     return result

@@ -439,9 +439,9 @@ def test_navigation_cancel_and_error_classification():
                               "signals": {}}):
         auth_nav.navigate_with_auth(page, should_cancel=cancel)
     c.check("cancel is polled before any sign-in interaction",
-            polls == [True] and page.gotos == ["https://target.example/report"])
-    c.check("cancel exits with only the final bounded status wait",
-            page.waits == [1000])
+            polls == [True] and page.gotos == [])
+    c.check("cancel skips the final wait and exits immediately",
+            page.waits == [])
 
     class OfflinePage:
         def goto(self, _url):

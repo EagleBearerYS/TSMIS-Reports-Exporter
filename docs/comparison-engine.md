@@ -1,9 +1,9 @@
 # Comparison Engine
 
-What this doc covers: `compare_core.py` — the one schema-parameterized engine behind every
-comparison type — its internals, the regression lock that guards it, the two output flavors,
-the verdict / incompleteness contract, the key-field / roadbed / duplicate-pairing logic, the
-write-path safety guards, and the three comparison families that delegate to it.
+Start with [comparison coverage and remaining work](comparison-coverage.md)
+for the report-by-report matrix. This guide describes how the engines load,
+pair, count and publish comparisons, how the values and formulas workbooks
+agree, and what makes a saved result reusable.
 
 This doc OWNS `compare_core` internals and the regression-lock harness. For the
 **code-level walkthrough** (the alignment/pairing algorithms, the exact formula
@@ -21,7 +21,9 @@ parsed).
 
 ## 1. One engine, many comparisons
 
-All comparisons are built by ONE engine: `scripts/compare_core.py`. It was extracted (v0.10.0)
+The standard two-sided comparisons use `scripts/compare_core.py`. Three-way
+and Three Days reuse its pairing code and have their own classification and
+workbook logic (§9o and §9p). The shared engine was extracted (v0.10.0)
 verbatim-then-parameterized from the approved TSMIS-vs-TSN Highway Log workbook
 (`compare_highway_log.py`) so the SAME proven engine builds the cross-environment comparisons
 too. A report-specific `CompareSchema` carries everything that varies (side names, header,
@@ -472,6 +474,27 @@ reference (`A1`..`ZZ9999999`) so a side named like a cell can't be misread. Ever
 names a side goes through `_sref`, so cross-env labels work without touching the locked TSMIS/TSN
 text.
 
+### Representation-only subtotal
+
+`CompareSchema.representation_fields` opts a field into one additional Summary
+line. `compare_core.count_diffs` calls `representation_only` only after a cell
+has been counted as different. The subtotal is fixed at build time in the
+values and formulas workbooks. The original text, `D` flag, counts and verdict
+remain the same.
+
+The original test requires matching nonempty ASCII letters and digits after
+ignoring separators and case. For text outside ASCII, a second comparison
+retains Unicode letters, numbers and combining marks after case folding.
+Dropping the Ñ in `PEÑA ROAD` or the separate tilde in a decomposed Ñ is a
+substantive edit. `PEÑA ROAD` and `Peña/Road` still qualify. An empty ASCII
+key still cannot enter the subtotal. This closes E11 (RB5-R2-FU-001).
+
+[The regression check](../build/check_compare_representation_class.py) covers
+Description in both vs-TSN editions of Highway Log, Highway Sequence, Intersection
+Detail and Ramp Detail, plus the Clean Road Highway build's landmark description
+vs TSN. It compares every populated cell and formula in both workbook formats.
+Only the one Summary subtotal changes for the Unicode fixture.
+
 ---
 
 ## 4. Workbook structure + the two flavors
@@ -845,14 +868,12 @@ toward the 16,384-column preflight.
 
 ## 9. The three comparison families
 
-All built by `compare_core`. The GUI Compare pane renders one **sub-tab per `COMPARE_GROUPS` id**
-(v0.16.1: `env` "Cross-environment" default, `tsn` "vs TSN"; the GUI appends a third sub-tab, the
-day-keyed "vs TSN Matrix", on its own). Every report's "between environments" compare lives in
-`env` (Highway Log included now); the file-based TSMIS-vs-TSN compares live in `tsn` (every report
-as of v0.17.0). Each `COMPARE_REPORTS`
-row `(label, module_or_adapter, kind, group)` shows only under its group. `kind` is `"files"`
-(file-vs-file) or `"folders"` (folder-vs-folder) — independent of `group`. See
-[reports.md](reports.md) for the registry + sub-tab wiring.
+The [comparison registry](../scripts/report_catalog.py) has 22 folder comparisons
+between environments (`env`), 22 file comparisons with TSN (`tsn`) and 11 PDF vs
+Excel checks (`self`). Each `COMPARE_REPORTS` row belongs to one group. The
+Compare tab also presents four matrices for vs TSN, vs Baseline, PDF vs Excel
+and Three Days. See [the report guide](reports.md) for the input formats and
+[the coverage check](../build/check_comparison_coverage.py) for the live counts.
 
 > **Shared substrate (`compare_tsn_common`, imported as `ctc`).** The five non-HL vs-TSN
 > FILE comparators (§9c Ramp Detail, §9d Ramp Summary, §9e Intersection Summary, §9f
@@ -864,7 +885,7 @@ row `(label, module_or_adapter, kind, group)` shows only under its group. `kind`
 > `compare_intersection_detail_pdf` — `TSMIS_PDF_VS_TSN` + `TSMIS_PDF_VS_EXCEL`, reusing
 > §9f's schema and loaders, the exact parallel of §9b's Highway Log (PDF) pair.
 
-### 9a. TSMIS vs TSN Highway Log — `compare_highway_log.py` (`"files"`, group `highway_log`)
+### 9a. TSMIS vs TSN Highway Log — `compare_highway_log.py` (`"files"`, group `tsn`)
 
 Schema + loaders + `suggest_name`. Takes a TSMIS Highway Log and a TSN Highway Log — **either two
 per-route workbooks (31 columns) or two consolidated ones (`Route` + 31)**. Shapes are
@@ -896,7 +917,7 @@ summary); absent claims get an explicit rebuild hint. The honest HL identity is
 (Route, roadbed-canonical Location); the TSMIS export has no County column, so the TSN print's
 district/county/route ownership rides the sidecar as a per-document CLAIM, never a key.
 
-### 9b. Highway Log (PDF) — `compare_highway_log_pdf.py` (`"files"`, group `highway_log`)
+### 9b. Highway Log (PDF) — `compare_highway_log_pdf.py` (`"files"`, groups `tsn` and `self`)
 
 Two file-vs-file comparisons (v0.14.0) that sidestep the buggy vendor Excel by sourcing the TSMIS
 side from the **PDF** consolidation. Both reuse `compare_highway_log._load_input` (any 31-column
@@ -975,46 +996,33 @@ Sequence: none). The comparator owns the sidecar list (`_NORMALIZED_SIDECARS`), 
 to the loader's `SIDECAR_HEADER` by `check_tsn_normalization_marker`. This runs alongside
 the 037 marker gate, so a reordered header is refused with or without a marker.
 
-### 9c. TSMIS vs TSN Ramp Detail — `compare_ramp_detail_tsn.py` (`"files"`, group `tsn`; remediation pending)
+### 9c. TSMIS vs TSN Ramp Detail — `compare_ramp_detail_tsn.py`
 
-The current **v0.17.0 product comparator** was the recipe later reports followed, but its
-source semantics are now superseded by the accepted Stage-8 oracle. Both sides are XLSX
-in different shapes, so each side has its own loader projecting to one shared header
-currently keyed on **PM**: the TSMIS side reads the **consolidated** Ramp Detail workbook
-**by POSITION** (its
-header row is column-shifted — the City Code / R/U / Description labels sit right of their values);
-the TSN side reads the statewide raw `Sheet 1` (18 DB columns) or the library's normalized workbook,
-taking the route from `LOCATION` ("01-DN-101"→"101"). Normalization: PM zero-pad → one canon,
-`Date of Record` → ISO, Description drops the TSMIS leading `"<route>/"` prefix; TSN `POP` maps to
-TSMIS `R/U`. `_SCHEMA` sets `key_field=PM`, `date_fields=("Date of Record",)`, and
-**`context_fields=("Ramp Name","On/Off","Ramp Type","ADT")`** — the TSN-only DB columns, shown for
-reference but never counted (see [§3](#3-compareschema-the-parameterization)). The TSN side is
-normalized once into the canonical TSN library via `tsn_load_ramp_detail.build_into`; normalization
-v3 appends District/County sidecars, but this comparator currently slices them away.
+Both Excel and PDF compare against the statewide raw `Sheet 1` or the
+normalized Ramp Detail library. `_physical_pm_key` pairs by **route, county
+and decimal postmile**. Numeric spellings such as `9.6` and `009.600` identify
+one location. Prefix and suffix remain source claims. District is compared.
+A missing county makes the row unusable. A route and postmile alone would
+combine 163 county identities into 81 keys on the audited pull.
 
-The accepted identity is **`(Route, County, norm_pm(PM))`**, not Route+PM. The exact TSN source has
-81 weak Route+PM keys spanning 163 county identities. County must stay visible and participate in
-identity; District is a separate asserted field. At `005/SD/72.366`, both TSMIS representations say
-District 12 and both TSN representations say 11, but the current product omits District and calls
-the row identical (CMP-AUD-185). Description normalization also deletes exactly 15 authoritative
-numeric prefixes (CMP-AUD-135), while Ramp Detail's raw `ADT_EFF_YEAR` and `EFF_DATE` claims remain
-outside the comparison/evidence projection (the RAMP remainder of CMP-AUD-133; its
-`PM_SFX` identity claim was conserved 2026-07-14, and the **Highway Detail remainder
-closed in v0.38.0** — its normalized library is v4 and now conserves every raw
-column the projection drops).
+The Excel loader recognizes the classic and July 2026 layouts. It strips only
+the route prefix the site adds to Description and keeps TSN's own numeric
+prefixes. The classic export has no On/Off or Ramp Type. Those fields stay
+context in Excel vs TSN even when a later Excel file carries them. PDF vs TSN
+counts both fields. A printed `-` or `NO RAMP LINEAR EVENT` can therefore
+produce a real difference against the frozen TSN record.
 
-For the bound 2026-07-09 source pull, independent Excel-vs-TSN truth is **15,212 paired, 4/198
-one-sided, 14,471 identical, 741 differing rows, and 847 differing cells**. Independent
-PDF-vs-TSN truth is **15,212 paired, 4/198 one-sided, 14,438 identical, 774 differing rows, and 998
-differing cells**. PDF-vs-Excel pairs all 15,216 rows and differs in exactly four Description cells.
-Current production instead reports 861 and 1,012 vs-TSN cells: 15 false Description differences
-minus the one hidden District difference. Raw and normalized TSN product paths are semantically
-identical, so this is a comparator contract defect, not a stale-library discrepancy. The permanent
-source/business gate is `build/check_phase8_ramp_detail_comparison.py`; the legacy product fixture
-remains useful only to reproduce the red behavior. Exact bindings are in
-[comparison-canary-bindings.md](planning/comparison-perfection/comparison-canary-bindings.md).
+**Historical check.** On the 2026-07-09 pull the independent source check
+found 15,212 paired rows, four only in TSMIS and 198 only in TSN, with
+847 differing Excel cells and 998 differing PDF cells. PDF vs Excel paired
+all 15,216 rows with four Description differences. The older implementation
+reported 861 and 1,012 cells by dropping 15 numeric prefixes and missing a
+District difference. The [audit ledger](planning/comparison-perfection/comparison-audit-findings.md)
+records the fixes to CMP-AUD-045, 135 and 185. See
+[the source bindings](planning/comparison-perfection/comparison-canary-bindings.md)
+and `build/check_phase8_ramp_detail_comparison.py`.
 
-### 9d. TSMIS vs TSN Ramp Summary — `compare_ramp_summary_tsn.py` (`"files"`, group `tsn`, **AGGREGATE**; remediation pending)
+### 9d. TSMIS vs TSN Ramp Summary — `compare_ramp_summary_tsn.py`
 
 The first **AGGREGATE** vs-TSN comparator — the recipe for the two Summary reports. Unlike the
 FLAT comparators (per-PM rows), each side reduces to ONE statewide `{category: count}` table, so
@@ -1034,8 +1042,9 @@ P/V are **Only in TSN**, while `Ramp Points w/out linework` is a display/provena
 excluded from comparison membership and verdicts. For the bound 2026-07-09 source pull, the exact
 shape is **29 both, 0 only-TSMIS, 2 only-TSN, 24 differing shared, 5 identical shared; TSMIS 15,216
 vs TSN 15,410**. Same-pull Ramp Detail sources contain P=2 and V=20, independently proving that
-Summary absence is not factual zero. The current implementation remains product-red: it projects
-P/V as TSMIS zeroes and emits no-linework as Only-in-TSMIS, producing the superseded 31/1/0 shape.
+Summary absence is not factual zero. The current comparator preserves P/V as
+one-sided and excludes the no-linework footer from the verdict. The older
+projection produced the superseded 31/1/0 shape.
 See [tsn-parsers.md](tsn-parsers.md) and the permanent
 `build/check_phase8_ramp_summary_comparison.py` gate. Live in both matrices.
 
@@ -1068,14 +1077,20 @@ shared; TSMIS 16,459 vs TSN 16,626**. TSNR plus both same-pull TSMIS formats pro
 Control F means red on the mainline; the raw TSN Summary PDF erroneously prints Control
 G's “red on all” text for F as well.
 
-Current production reproduces all source-backed values, one-sided statuses/blanks,
-verdict semantics, formulas/values twins, and familiar-sheet numbers exactly. Acceptance
-does not excuse its open strict-count/duplicate/route-universe, raw-fold/correction-
-provenance, metadata, or familiar-note defects (CMP-AUD-020/021/022/023/076/144/145/
-146/183/184). See [tsn-parsers.md](tsn-parsers.md) and permanent gate
-`build/check_phase8_intersection_summary_comparison.py`. Live in both matrices.
+The [audit ledger](planning/comparison-perfection/comparison-audit-findings.md)
+records the completed count, duplicate, coverage, provenance and note checks
+(CMP-AUD-020–023, 076, 144–146 and 183–184). See [TSN parsing](tsn-parsers.md)
+and `build/check_phase8_intersection_summary_comparison.py`.
 
-### 9f. TSMIS vs TSN Intersection Detail — `compare_intersection_detail_tsn.py` (FLAT; current product route+PM, approved physical key richer)
+### 9f. TSMIS vs TSN Intersection Detail — `compare_intersection_detail_tsn.py`
+
+**Current comparison.** `_physical_id_key` uses base route, county, the complete
+postmile prefix and numeric postmile. District and County are compared. Route
+Suffix, ML Eff-Date and CS Eff-Date differences appear in red in Report View
+without counting toward Major. Int St Eff-Date differences count toward Major.
+The loader recognizes the July and September 2026 export layouts.
+
+**Historical behavior and audit measurements**
 
 The Ramp Detail FLAT recipe for Intersection Detail, forward-ported in v0.18.0 to its **v0.17.8**
 state (P15). TSMIS side = the consolidated workbook read **by position** (its header is column-shifted
@@ -1124,17 +1139,13 @@ cells**; PDF-vs-TSN has the same row universe and **21,683 cells**. PDF↔Excel 
 values that PDF cannot render and one HG value where PDF plus raw/normalized TSN agree
 against Excel. Raw↔normalized TSN pairs all 16,626 rows with zero asserted differences.
 
-All five production legs in both workbook modes reproduce the current overlapping cells,
-one-sided inventories, visible source sheets, and hidden snapshots exactly. That is not
-semantic acceptance: Comparison omits County/District and keys Route+PM; it re-derives
-explicit member Route/`S` from Location; both PDF-vs-TSN legs omit Report View; and the
-normalized Report View blanks all 16,626 `MAIN_EFF_DATE`, `MAIN_ADT`, and `CROSS_ADT`
-claims that the raw leg maps. These are the exact CMP-AUD-045/068/070/133 red paths.
-The source result passes 24 audit invariants and the permanent gate passes 31 mutations;
-`production_overlapping_comparison_cells_exact=true` while
-`production_value_projection_exact=false` and
-`production_comparison_semantics_exact=false`. The older 7.8 21,675-cell count above
-remains version-pinned history; it does not override the current 7.9 count.
+At the time of the audit, the five production paths agreed on their overlapping
+cells but omitted County and District, used a weaker key, lost Report View in
+the print comparison and omitted normalized TSN Report View fields. These
+were the original failures behind CMP-AUD-045, 068, 070 and 133. Their
+[resolution records](planning/comparison-perfection/comparison-audit-findings.md)
+explain the subsequent changes. The earlier 7.8 and 7.9 counts describe their
+own source pulls.
 
 ### 9f-2. TSMIS vs TSN Highway Detail — `compare_highway_detail_tsn.py` (FLAT, route + canonical PM; v0.20.0)
 
@@ -2363,14 +2374,9 @@ supplies their target-aware output lease; it does not maintain a forked equality
 foundation it sits on was audited cell-accurate over the full 6-env batch (2026-06-18; see
 [roadmap.md](roadmap.md) closed findings).
 
-- **Rows** = `reports.matrix_rows()` — **all 12 comparable report editions**: Ramp Summary; Ramp
-  Detail Excel/PDF; Highway Sequence Excel/PDF; Highway Log Excel/PDF; Intersection Summary;
-  Intersection Detail Excel/PDF; and Highway Detail Excel/PDF. **Every cell of
-  the matrix is coded — nothing is greyed**: both Intersection reports gained a cross-env adapter
-  (`compare_env.INTERSECTION_SUMMARY` AGGREGATE-per-route + `INTERSECTION_DETAIL` flat) in v0.17.0, the
-  **HL-PDF** row's cross-env mode is `compare_env.HIGHWAY_LOG_PDF`, and v0.18.0 added the **Intersection
-  Detail (PDF)** row with `compare_env.INTERSECTION_DETAIL_PDF` (both PDF rows parse both sides from the
-  PDF export). `reports.tsn_matrix_extra_rows()` is empty (every report is a full row).
+- **Rows** come from `reports.matrix_rows()`. All 22 editions have their own
+  cross-environment adapter. Each PDF row reads both sides from PDF exports.
+  `reports.tsn_matrix_extra_rows()` is empty.
 - **Per-row comparison MODE** (`matrix._row_modes`, picked via a dropdown under each row's name,
   persisted in `settings.matrix_row_modes`):
   - `env` — cross-environment (env vs baseline; `compare_env.<adapter>.compare_folders`). **All 22 rows** (Highway Summary joined in v0.37.0; the last nine editions in v0.48.0).
@@ -2434,22 +2440,11 @@ foundation it sits on was audited cell-accurate over the full 6-env batch (2026-
 
 ### 12b. The Compare-tab "vs TSN Matrix" (`scripts/day_matrix.py`, v0.16.0; generalized v0.16.1)
 
-> **0.17.0 plug-in (GENERALIZED):** the matrix lists EVERY report and the dispatch is now
-> report-agnostic. To light a report up, the ONLY required step is adding it to
-> **`matrix.tsn_comparator_for(row_key)`** (and, for a FLAT report, its consolidator to
-> `reports._CONSOLIDATOR_BY_SUBDIR`) — `tsn_supported()` then flips it on in BOTH matrices
-> automatically (`_row_modes` + `day_matrix._day_rows` + `available_days` all gate on it).
-> `day_matrix.TSN_SUBDIR` is GONE → per-row `tsn_subdir`; `consolidate_and_compare_tsn` is
-> keyed on `(row_key, subdir)` and consolidates via `reports.consolidator_for_subdir`. **Live
-> today: **all 12 comparable report editions**. Each PDF row shares its family's TSN dataset key
-> with its Excel sibling; nothing is greyed.
-
-A **second, manual** matrix under the **Compare** tab — a sibling of the Everything matrix but
-day-keyed instead of env-keyed: **rows = report types, columns = exported days you add, each cell =
-(report, day) vs TSN**. ONE data source for the whole matrix (default `ssor-prod`); **no
-cross-environment, no live re-export** (it compares specific historical exports). **All 12
-comparable report editions are live**; nothing is greyed. (Highway Summary joined the CROSS-ENV matrix in v0.37.0 and gained its vs-TSN comparator in v0.37.0, so its cells are live too. It is not a PDF-vs-Excel matrix
-row.) Like `matrix.py`, it NEVER edits the manual compare code — it only orchestrates.
+The vs TSN matrix has **22 edition rows**. Columns are exported days from the
+selected source. Each cell compares that day's files with the report's TSN
+dataset, shared by the PDF and Excel editions. `day_matrix._day_rows` uses
+`matrix.tsn_supported` and `matrix.tsn_subdir_for` to resolve each row. A
+comparison reads the saved files without starting a new export.
 
 - **Shared engine:** `day_matrix.build_day_cell` delegates to `matrix.consolidate_and_compare_tsn`
   (the same path `build_comparison`'s tsn branch uses, now keyed on `(row_key, subdir)`) over the
@@ -2508,10 +2503,28 @@ row.) Like `matrix.py`, it NEVER edits the manual compare code — it only orche
   cells, scoped rebuild list, build guards, and the gui_api bridge incl. the shared queue). **Owed on
   the work PC:** building two real days vs TSN end-to-end.
 
+#### Copied TSN libraries
+
+`tsn_library.status` can reuse a copied canonical library whose consolidated
+workbook timestamp changed. The recorded build time and the copy's timestamp
+must both be at least as recent as every raw member. The raw file set, names
+and content, catalog normalizer version, workbook byte length and SHA-256,
+and dataset identity token must all match the original complete certificate.
+An unfinished `.tmp` publication prevents this exception. The reader checks
+the certificate, raw inputs and workbook twice more before returning a token.
+
+`consolidation_meta.read_outcome` also checks the exact certificate through
+`tsn_library.copied_outcome_current` when normal timestamp validation fails.
+This keeps producer claims and the original file identity on the private
+comparison copy made by `matrix_build.captured_tsn_workbook`. It never rewrites
+the library. Explicit selections keep their file identity checks. A new build
+still needs its own exact timestamp at publication. The [freshness check](../build/check_tsn_freshness.py)
+exercises copies, changed files, incomplete metadata and failed publication.
+
 ### 12c. The Compare-tab "vs Baseline Matrix" (`scripts/baseline_matrix.py`, v0.26.0)
 
 A **third** matrix, a sibling of the vs TSN Matrix with the same day-column mechanics but a
-different other side: **rows = the 12 report types, columns = exported days you add, each cell =
+different other side. **Rows are the 22 editions, columns are exported days you add, and each cell is
 (report, day) vs a picked BASELINE copy of the SAME report** — an earlier day's run folder, or the
 Export-Everything store (`<batch_dest>/<source>/`) for the same source. It answers "did this report
 change since an earlier pull?" — same source, same report, same FORMAT by construction (each row's
@@ -2564,30 +2577,24 @@ PDF baseline.
 
 ### 12d. The ArcGIS-tab "Reports vs ArcGIS" matrix (`scripts/arcgis_matrix.py`, 2026-09-02; editions + rename v0.47.0)
 
-The **fifth** matrix — the other four live under Compare and Everything. Called
-*Reports vs layers* until v0.47.0. **Rows = every EXPORT EDITION of every report in the
-`arcgis_reports` registry** — the Excel export and the print (PDF) edition are separate
-rows (`arcgis_reports.editions()`, derived from `report_catalog.EXPORT`: a print
-edition's key is its family's plus `_pdf`, Ramp Summary's Excel sibling `_excel`; the
-report's own key leads), in the site's report order, the reports still waiting on a
-build listed greyed with the reason, and the three Clean Road files (owner decision
-2026-09-02; comparable since v0.50.0, §9n). **Columns = exported days you add; each cell = that day's export of the
-row's edition, consolidated from its run folder through the shared
-`matrix._ensure_consolidated`, vs the report's ONE ArcGIS build.** Both sides are TSMIS,
-so they should agree. Until v0.47.0 a row was a report and its cell read whichever
-edition a day had (Excel preferred), so a day with both compared only the Excel; now
-both editions compare against the same build — the shape the owner set on 2026-10-05
-("all the ArcGIS builds will be Excel; both PDF and Excel exports compare with that one
-version"). An edition is comparable when its report has a build and a comparator AND
-the app consolidates that edition (both editions consolidate to the same shape — each
-report's PDF-vs-Excel self-check proves it — so one comparator per report serves both).
+`arcgis_reports.editions()` lists **24 rows, 12 with working comparisons**.
+Each export edition gets one row per layer source. Clean Road Intersection
+has two sources, Master Intersection and the IM tables (§9n), adding two rows
+to the 22 editions. The same two exports serve both builds. Six builds cover
+five reports. Each remaining report needs a builder and comparator before the
+matrix can enable its two rows. The [coverage table](comparison-coverage.md)
+names them.
 
-- **One build per report, refreshed in place** (owner decisions 2026-09-02 /
-  2026-10-05). The builds live on the **ArcGIS ▸ ArcGIS reports** tab (v0.47.0): every
-  row of a report — both editions, every day — compares against `arcgis_side(report)`,
-  the newest (and only) build of that report, so nothing on the matrix picks or builds
-  it (`build_mod.OUT_PATH`; HD and ID under `output/arcgis_reports/`, Clean Road
-  Highway under `output/arcgis_cleanroad/`). `build_report(report)` builds it — gating
+Columns are exported days. A cell consolidates that day's edition from the
+run folder using `matrix._ensure_consolidated` and compares it with the build
+for that row. Each source has one Excel build for both the PDF and Excel rows.
+Rows awaiting support stay grey with the reason.
+
+- **One build per source, refreshed in place.** The **ArcGIS ▸ ArcGIS reports**
+  tab manages the builds. `arcgis_side(report)` reads the build at
+  `build_mod.OUT_PATH` for both editions on every day. Highway Detail and
+  Intersection Detail use `output/arcgis_reports/`. Clean Road Highway uses
+  `output/arcgis_cleanroad/`. `build_report(report)` creates each build, gating
   on the report's OWN `REQUIRED_LAYERS`, with the as-of defaulting to the OLDEST export
   date among those layers (`arcgis_layers.consistent_asof`; v0.46.0 — a partly
   refreshed library records each layer's own export time) and never the TSN extract's —
@@ -2669,6 +2676,33 @@ report's PDF-vs-Excel self-check proves it — so one comparator per report serv
   reading stale after a rebuilt build, zero evidence artifacts — `build_report`'s guards
   + as-of default, and the reports endpoints + the multi-report worker).
 
+#### Published counts for Three-way and Three Days
+
+Both matrices require the **values workbook, its counts record and the matching
+results cache**. Older workbooks remain on disk. A result without these
+bindings shows as stale until rebuilt once.
+
+1. `consolidation_meta.publish_bound_counts` generates a fresh `counts_generation`
+   for each publication. The `counts_binding` digest covers the comparison kind,
+   generation, values workbook SHA-256 and serialized counts. Publication must
+   read back the same counts and generation before the matrix records the result.
+   A previous record for identical workbook bytes cannot satisfy this check.
+2. `read_bound_counts` reads one strict JSON record, checks that the completion
+   and typed counts agree, verifies the digest and rejects a pending `.tmp`
+   record. The validators check class and column totals. Three Days also
+   validates every pair and checks that direct and through-middle pairing account
+   for the same first and last records. The pairings themselves may differ.
+3. The matrix checks `_state/_results.json` for the workbook timestamp, input
+   fingerprint, generation and completion. A missing or mismatched record
+   withholds the counts and leaves the cell stale. A verified partial result
+   keeps its observed counts visible and stays eligible for another build.
+   Source freshness and the producer version are checked separately.
+
+[The publication check](../build/check_three_counts.py) exercises both
+writers and both matrix readers, including an edited workbook with the
+original size and timestamp, corrupt counts, a conflicting pending record,
+a missing cache and a write that reports success without publishing.
+
 ### 12e. The ArcGIS-tab "Three-way" matrix (`scripts/three_way_matrix.py`, v0.51.0)
 
 The **sixth** matrix, on the ArcGIS tab between Reports vs ArcGIS and Clean Road vs TSN.
@@ -2679,7 +2713,8 @@ days**, **each cell = that day's export vs the report's TSN dataset vs its ArcGI
 by-day vs-TSN matrix's (`matrix.tsn_source`, healed by `tsn_library.ensure_current` before a
 build, the user's `matrix_tsn_files` pick honoured), the ArcGIS build is
 `arcgis_matrix.arcgis_side(family)`, and the export consolidates through the shared
-`matrix._ensure_consolidated`.
+`matrix._ensure_consolidated`. Clean Road Intersection uses the IM tables here.
+The Master Intersection build is available in Reports vs ArcGIS.
 
 - **Cell state** rides the shared `matrix._staleness` with three sources — `export` (the
   day's folder, fingerprinted), `tsn` (its identity token, required) and `layers` (the
@@ -2694,7 +2729,7 @@ build, the user's `matrix_tsn_files` pick honoured), the ArcGIS build is
   the tooltip carries every class and the record counts.
 - **Store:** `output/comparisons/three-way-by-day/<run>/<row>_three_way <run>.xlsx`, the
   freshness cache in `_state/_results.json` (identity `three-way-by-day`: built-at mtime,
-  completion, input fingerprint, `source_identities` {tsn, layers}, producer version) and the
+  completion, `counts_generation`, input fingerprint, `source_identities` {tsn, layers}, producer version) and the
   attempts overlay beside it.
 - **Queue:** compare Jobs carry `which:"three_way"` → `ThreeWayMatrixCompareWorker`.
   Bridge (`gui_three_way_api`): `three_way_matrix_info`, `set_three_way_matrix_source`,
@@ -2726,10 +2761,9 @@ consolidation, no TSN dataset and no baseline to pick.
 - **Cell state** rides the shared `matrix._staleness` with three sources (`day1`,
   `day2`, `day3`: each day's export folder) and one fingerprint over the three folders,
   so a route added to, removed from or re-exported on ANY of the three days reads the
-  cell stale. It is stricter than the shared reader in one place: a built workbook
-  whose results-cache record is gone or is another build's reads
-  `cache_missing_or_mismatched`, never fresh. The counts come only from the workbook's
-  sidecar (`three_day.read_counts`); `missing_days` names the days with no export.
+  cell stale. Both this matrix and Three-way require the matching publication
+  described above. `three_day.read_counts` supplies the counts and
+  `missing_days` names the days with no export.
 - **Store:** `output/comparisons/three-days/<d3>/<row>_three_days <d1> <d2> <d3>
   <source>.xlsx`, filed under the newest day. The name carries all three days and the
   matrix source in its explicit site form (`ssor-prod dev-site`), so two sets sharing a
@@ -2738,7 +2772,7 @@ consolidation, no TSN dataset and no baseline to pick.
   folder is the bare date to keep the path short: the sidecar beside the workbook is
   the longest path a cell writes, and it is no longer than the Three-way matrix's. The
   freshness cache is `_state/_results.json` (identity `three-days`: built-at mtime,
-  completion, input fingerprint, producer version), keyed
+  completion, `counts_generation`, input fingerprint, producer version), keyed
   `<d1>|<d2>|<d3>|<source>|<row>`, with the attempts overlay beside it. The grid, Add
   and Build all read ONE source (`GuiThreeDayMixin._three_day_source`: the saved one
   while it is still offered, else the default), and `build_cell` takes a source in
@@ -2814,12 +2848,11 @@ print folders beside the compared selections, and a target with no cell
 rectangle inside the record's own printed lines REFUSES instead of guessing
 (PCOA-FINAL-005 — `_box_within_record`, both axes, engine-enforced on every
 print lane).
-Four live adapters over the shared engine — `evidence_intersection_detail` and
-`evidence_ramp_detail` (each ONE statewide TSN print), `evidence_highway_log`
-and `evidence_highway_sequence` (district TSN prints, with the per-print
-routing — below) — plus two dormant ones kept per the ruling:
-`evidence_highway_detail` (the reserved fifth family) and
-`evidence_ramp_summary` (env-only, unregistered).
+Five adapters support both vs TSN and comparisons between two site prints.
+`evidence_intersection_detail` and `evidence_ramp_detail` each use one statewide
+TSN print. `evidence_highway_log`, `evidence_highway_sequence` and
+`evidence_highway_detail` use district prints. Clean Road Highway adds the sixth
+site-print adapter below. `evidence_ramp_summary` remains unregistered.
 The HD-specific bullets below apply to the others analogously; the ID/HL/HSL/RD
 differences are called out inline. **Ramp Detail's wrinkle is DUAL-ROW discipline**
 (v0.26.0): its two rows ride DIFFERENT compared sets — the PDF row's comparison

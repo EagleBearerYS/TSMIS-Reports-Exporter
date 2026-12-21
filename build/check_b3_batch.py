@@ -13,6 +13,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
@@ -21,6 +22,9 @@ import batch_manifest
 import gui_api
 
 _fail = []
+_BAD_DESTINATIONS = (None, "", "  ", 1, [], {}, "relative", "D:relative",
+                     r"\\server\share\store", str(ROOT / "bad") + "\0folder",
+                     str(ROOT / ".." / "store"))
 
 
 def check(name, cond):
@@ -34,7 +38,7 @@ def test_manifest_module():
     p = Path(tempfile.mkdtemp(prefix="tsmis_bm_")) / "batch_job.json"
     m = batch_manifest.build(["ramp_summary", "highway_log"],
                              [("ssor", "prod"), ("ars", "prod")],
-                             fast=False, workers=1, auto_consolidate=True)
+                             fast=False, workers=1, auto_consolidate=True, dest=str(p.parent / "store"))
     check("build: v2 version", m["version"] == 2)
     check("build: reports kept as export-op KEYS",
           m["reports"] == ["ramp_summary", "highway_log"])
@@ -59,7 +63,7 @@ def test_manifest_module():
     # the FROZEN v0.17 order, and load() presents the manifest as v2 so the next save
     # rewrites it forward (F7).
     v1 = {"version": 1, "reports": [0, 3, 6], "fast": False, "workers": 1,
-          "auto_consolidate": False, "dest": "", "created": "",
+          "auto_consolidate": False, "dest": m["dest"], "created": "",
           "steps": [{"src": "ssor", "env": "prod", "status": "pending"}]}
     p.write_text(json.dumps(v1), encoding="utf-8")
     loaded = batch_manifest.load(p)
@@ -73,16 +77,24 @@ def test_manifest_module():
     check("v1 out-of-range index -> poison kept 1:1 (not dropped)",
           batch_manifest.load(p)["reports"] == ["ramp_summary", batch_manifest._INVALID_KEY])
 
+    accepted = []
+    for saved in (v1, m):
+        missing = dict(saved)
+        del missing["dest"]
+        for bad in [missing] + [dict(saved, dest=d) for d in _BAD_DESTINATIONS]:
+            batch_manifest.save(bad, p)
+            if batch_manifest.load(p) is not None:
+                accepted.append(bad)
+    check("v1 and v2 manifests require a local absolute destination", not accepted)
+
     p.write_text("{ this is not json", encoding="utf-8")
     check("corrupt file -> None", batch_manifest.load(p) is None)
-    p.write_text(json.dumps({"version": 999, "steps": []}), encoding="utf-8")
+    p.write_text(json.dumps(dict(m, version=999)), encoding="utf-8")
     check("unsupported version -> None", batch_manifest.load(p) is None)
-    p.write_text(json.dumps({"version": 2, "reports": [],
-                             "steps": ["not-a-step"]}), encoding="utf-8")
+    p.write_text(json.dumps(dict(m, steps=["not-a-step"])), encoding="utf-8")
     check("non-object step -> None (never crashes pending())",
           batch_manifest.load(p) is None)
-    p.write_text(json.dumps({"version": 2, "reports": [],
-                             "steps": [{"src": "ssor", "status": "pending"}]}),
+    p.write_text(json.dumps(dict(m, steps=[{"src": "ssor", "status": "pending"}])),
                  encoding="utf-8")
     check("step missing env -> None (never crashes pending())",
           batch_manifest.load(p) is None)
@@ -124,6 +136,18 @@ def test_gui_api_batch():
               a.start_batch_export(["__nope__"], ["ssor-prod"], False, 1).get("error"))
         check("no environments -> error",
               a.start_batch_export(["ramp_summary"], [], False, 1).get("error"))
+
+        with patch.object(gui_export_api.settings, "get_batch_dest", return_value="relative"):
+            check("a bad configured destination cannot start or write a job",
+                  a.start_batch_export(["ramp_summary"], ["ars-prod"], False, 1).get("error")
+                  and store["m"] is None and a._task is None and not _FakeBatchWorker.instances)
+        rejected = []
+        for dest in _BAD_DESTINATIONS:
+            store["m"] = bm.build(["ramp_summary"], [("ars", "prod")], False, 1, False, dest)
+            rejected.append(a.resume_batch().get("error"))
+        check("invalid resume destinations never claim a task or start a worker",
+              all(rejected) and a._task is None and not _FakeBatchWorker.instances)
+        store["m"] = None
 
         res = a.start_batch_export(["ramp_summary", "highway_log"],
                                    ["ssor-prod", "ars-prod"], False, 1, True)

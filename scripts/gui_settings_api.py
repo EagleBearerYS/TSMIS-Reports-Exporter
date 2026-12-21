@@ -152,20 +152,37 @@ class GuiSettingsMixin:
         """Save (or clear, with an empty value) one environment's TSMIS
         address. Applies to the very next sign-in / export / verify — the
         stopgap for "the site moved before an app update shipped"."""
+        if source not in DATA_SOURCES or environment not in ENVIRONMENTS:
+            return {"error": "Choose a listed data source and environment."}
         url = (url or "").strip()
         if url == default_site_url(source, environment):
-            url = ""                      # typing the default back = no override
-        try:
-            settings.set_site_url(source, environment, url)
-        except ValueError as e:
-            return {"error": str(e), "site_urls": self._site_url_rows()}
+            url = ""
+        with self._lock:
+            if self._task:
+                return {"error": "Finish the current task before changing addresses.",
+                        "site_urls": self._site_url_rows()}
+            try:
+                settings.set_site_url(source, environment, url)
+            except ValueError as e:
+                return {"error": str(e), "site_urls": self._site_url_rows()}
+            except OSError:
+                return {"error": "Could not save the address. Check data folder permissions.",
+                        "site_urls": self._site_url_rows()}
+            self._env_access.pop(f"{source}-{environment}", None)
+            current = (source, environment) == self._selected_site
+            if current:
+                self._site_changed()
+            else:
+                self._interrupt_check()
         label = f"{DATA_SOURCE_LABELS.get(source, source)} / " \
                 f"{ENVIRONMENT_LABELS.get(environment, environment)}"
         if url:
-            self._emit_log(f"Site address for {label} changed to {url} "
-                           "(used from the next sign-in or export on).")
+            self._emit_log(f"Site address for {label} updated.")
         else:
             self._emit_log(f"Site address for {label} reset to the default.")
+        self._push_state()
+        if current:
+            self._maybe_active_env_check("site_switch")
         return {"ok": True, "site_urls": self._site_url_rows()}
 
     @_api_method
@@ -176,24 +193,27 @@ class GuiSettingsMixin:
         addresses). Returns the refreshed site-URL rows for the Settings list."""
         if preset not in ("dev", "prod"):
             return {"error": "Unknown site preset."}
-        failed = []
-        for src in DATA_SOURCES:
-            for env in ENVIRONMENTS:
-                url = dev_site_url(src, env) if preset == "dev" else ""
-                try:
-                    settings.set_site_url(src, env, url)
-                except ValueError as e:
-                    failed.append(f"{src}-{env}: {e}")
-        if failed:
-            self._emit_log("Some site addresses couldn't be set: " + "; ".join(failed))
-            return {"error": "Some addresses couldn't be set — see the log.",
-                    "site_urls": self._site_url_rows()}
+        changes = {(src, env): dev_site_url(src, env) if preset == "dev" else ""
+                   for src in DATA_SOURCES for env in ENVIRONMENTS}
+        with self._lock:
+            if self._task:
+                return {"error": "Finish the current task before changing addresses.",
+                        "site_urls": self._site_url_rows()}
+            try:
+                settings.set_site_urls(changes)
+            except (ValueError, OSError) as exc:
+                log.warning("site preset: could not save settings (%s)", type(exc).__name__)
+                return {"error": "Addresses unchanged. Check data folder permissions.",
+                        "site_urls": self._site_url_rows()}
+            self._env_access.clear()
+            self._site_changed()
         self._emit_log("All site addresses set to the "
                        + ("development site (tsmis-dev.dot.ca.gov), where reports "
                           "are released before they are approved for the main site."
                           if preset == "dev"
                           else "built-in main site (tsmis.dot.ca.gov)."))
         self._push_state()
+        self._maybe_active_env_check("site_switch")
         return {"ok": True, "site_urls": self._site_url_rows()}
 
     # ---- Built-in Chromium download / delete -----------------------------------
@@ -202,9 +222,7 @@ class GuiSettingsMixin:
         with self._lock:
             if self._task:
                 return {"error": "A task is already running."}
-            if self._active_check:
-                self._active_check_supersede.set()   # the check yields; retry wins
-                return {"error": "Checking the sign-in status in the background — try again in a few seconds."}
+            self._interrupt_check()
             self._coord.claim_direct("chromium")   # claim + bump epoch (gate already checked)
         self.cancel_event.clear()
         self._emit_log(start_log)
@@ -214,7 +232,8 @@ class GuiSettingsMixin:
                               if action == "download" else
                               "Removing the Built-in Chromium…")})
         self._push_state()
-        ChromiumWorker(self._gated_queue(), action, self.cancel_event).start()
+        self._start_browser_worker(ChromiumWorker(self._gated_queue(), action, self.cancel_event),
+                                   exclusive=True)
         return {"ok": True}
 
     @_api_method
@@ -346,9 +365,9 @@ class GuiSettingsMixin:
         self._emit({"t": "run_started", "mode": "consolidate",
                     "label": "Deleting reports…"})
         self._push_state()
-        ResetWorker(self._gated_queue(), include_input=include_input,
-                    cancel_event=self.cancel_event,
-                    targets=preview_targets).start()
+        self._start_browser_worker(ResetWorker(
+            self._gated_queue(), include_input=include_input,
+            cancel_event=self.cancel_event, targets=preview_targets), exclusive=True)
         return {"ok": True}
 
     def _on_reset_done(self, payload):
@@ -436,7 +455,7 @@ class GuiSettingsMixin:
         (or device sign-in) and runs on the shared single-task slot so
         progress shows in the activity log like any other run."""
         # Runs under the consolidate slot but drives a browser, so — unlike a
-        # real consolidation — it must wait out the background sign-in check.
+        # real consolidation — it takes priority over an automatic check.
         err = self._claim_task_error("consolidate", needs_browser=True)
         if err:
             return err
@@ -452,8 +471,8 @@ class GuiSettingsMixin:
             import site_capture                    # lazy: pulls playwright
             return site_capture.capture(events=events)
 
-        ConsolidateWorker(_run, self._gated_queue(), self.cancel_event,
-                          lambda _p: True).start()
+        self._start_browser_worker(ConsolidateWorker(
+            _run, self._gated_queue(), self.cancel_event, lambda _p: True))
         return {"ok": True}
 
     @_api_method
@@ -516,12 +535,17 @@ class GuiSettingsMixin:
     def clear_saved_login(self):
         """Settings-tab action: forget the saved session (the file is deleted;
         automatic device sign-in, when available, is unaffected)."""
-        removed = clear_auth()
         with self._lock:
-            self._authed = False
+            if self._task:
+                return {"error": "Finish the current task before removing your saved sign-in."}
+            self._interrupt_check()
+            removed = clear_auth()
+            self._signin_results.pop("file", None)
+            self._env_access.clear()
         self._refresh_auth()
-        self._emit_log("Saved login deleted — click 'Log in' to sign in again."
-                       if removed else "There was no saved login to delete.")
+        if not removed and self._saved_state != "missing":
+            return {"error": "The sign-in file could not be removed. Check folder permissions."}
+        self._emit_log("Saved sign-in removed." if removed else "There was no saved sign-in.")
         self._push_state()
         return {"ok": True, "removed": removed}
 

@@ -333,6 +333,9 @@ function buildStatic() {
 function updateReportCount() {
   const n = [...$("reportList").querySelectorAll("input")].filter((c) => c.checked).length;
   $("reportCount").textContent = `${n} selected`;
+  const start = $("btnStartExport");
+  start.disabled = !n || !!S.st?.task;
+  start.title = n ? "" : "Select at least one report to export.";
 }
 
 // ------------------------------------------------------------- renders -----
@@ -379,6 +382,8 @@ function applyLockState(locked) {
   S._lockApplied = locked;
   document.body.classList.toggle("busy", locked);
   document.querySelectorAll("[data-lock-when-busy]").forEach((el) => { el.disabled = locked; });
+  if (siteActionPending) $("selSource").disabled = $("selEnv").disabled = true;
+  syncConsControls();  // unlocking must not make a missing export actionable
   Object.keys(SETTING_INPUTS).forEach((id) => { $(id).disabled = locked; });
   ["setDebugLog", "setDevtools", "setEnvCheckSignin", "setEnvCheckStart",
    "setNotifyFinish"].forEach((id) => { $(id).disabled = locked; });
@@ -395,64 +400,164 @@ function applyLockState(locked) {
    "cmpDirA", "cmpDirB", "btnOpenConsInput"].forEach((id) => { $(id).disabled = locked; });
 }
 
+// The file on disk and a sign-in that reached TSMIS are different facts.
+// Keep both methods visible even when a task takes over the activity card.
+function signInView(st) {
+  const lg = st.logins || {}, file = lg.file || {}, edge = lg.device || {};
+  const row = (dot, label, detail) => ({ dot, label, detail });
+  function method(data, saved) {
+    const when = data.checked_at ? " at " + data.checked_at : "";
+    const age = data.age_h == null ? "" : "Saved " + fmtAge(data.age_h * 3600) + ". ";
+    if (lg.checking === (saved ? "file" : "device"))
+      return row("busy", "Checking…", "You can start an export or comparison now.");
+    if (saved && !file.valid) {
+      if (file.status === "expired") return row("warn", "Expired", age + "Choose Sign in to renew it.");
+      if (file.status === "rejected") return row("warn", "Sign in again", "The saved sign-in failed here. It may have expired.");
+      if (file.status === "unreadable") return row("warn", "Unreadable", "Choose Sign in to replace the unreadable file.");
+      return row("unknown", "None", "Choose Sign in to save a session for fast mode.");
+    }
+    if (data.result === "manual")
+      return row("unknown", "Signed in manually", "Check Edge sign-in to see if this PC can sign in automatically.");
+    if (data.result === "unreachable")
+      return row("warn", "Offline", "TSMIS could not be reached. Check your network or VPN.");
+    if (data.result === "denied")
+      return row("bad", "Access denied", "This account lacks access to the selected environment.");
+    if (data.result === "wrong_site")
+      return row("bad", "Wrong site", "Check this environment’s address in Settings.");
+    if (data.result === "error")
+      return row("warn", "Check failed", "Try checking again. The log has more detail.");
+    if (data.result === "no_signin" || (!saved && data.reason && !data.ok))
+      return row("warn", saved ? "Needs sign-in" : "Didn’t sign in", saved
+        ? age + "It may have expired or need another verification step."
+        : "Edge couldn’t sign in silently. Choose Sign in to complete any prompts.");
+    if (data.result === "unverified")
+      return row("warn", "Signed in", "Couldn’t confirm the environment or report list. Check all environments in Settings.");
+    if (data.ok || ["ok", "listed", "reports_off", "no_reports"].includes(data.result))
+      return row("ok", "Verified", (saved ? age : "") + "Signed in" + when
+        + (saved ? ". Supports fast mode." : " with this PC’s work account. One browser at a time."));
+    return saved
+      ? row("unknown", "Saved", age + "Access has not been checked on this site.")
+      : row("unknown", "Not checked", "Edge can try this PC’s work account automatically.");
+  }
+  const f = method(file, true), d = method(edge, false);
+  const primary = file.valid ? f : d;
+  let title = file.valid ? "Saved sign-in" : "No saved sign-in";
+  let hint = file.valid ? "Exports use your saved sign-in. Fast mode is available."
+    : "Exports will try Edge automatically. Sign in to use fast mode.";
+  if (primary.dot === "ok") {
+    title = file.valid ? "Saved sign-in verified" : "Edge verified";
+    if (!file.valid) hint = "Exports use Edge with one browser. Sign in for fast mode.";
+  } else if (["unreachable", "wrong_site", "denied"].includes((file.valid ? file : edge).result)) {
+    title = primary.label;
+    hint = primary.detail;
+  } else if (primary.dot === "warn" || (f.dot === "warn" && !file.valid)) {
+    title = file.status === "expired" ? "Saved sign-in expired" : "Check sign-in";
+    hint = primary.dot === "warn" ? primary.detail : f.detail + " Exports can still try Edge.";
+  }
+  if (file.valid && file.result === "no_signin" && d.dot === "ok")
+    hint = "The saved sign-in needs attention. Exports can retry with Edge in one browser.";
+  if (lg.checking) {
+    title = lg.checking === "file" ? "Checking saved sign-in…" : "Checking Edge…";
+    hint = "You can start an export or comparison while this check runs.";
+  }
+  return { f, d, title, hint, dot: lg.checking ? "busy"
+    : primary.dot === "unknown" && f.dot === "warn" ? "warn" : primary.dot };
+}
+
+function renderSignIn(st) {
+  const { f, d, title, hint, dot } = signInView(st);
+  const lg = st.logins || {};
+  setDot($("authDot"), st.login_phase ? "busy" : dot);
+  $("authText").textContent = st.login_phase ? st.auth_text : title;
+  $("authChip").title = hint + " Click for sign-in details.";
+  for (const [name, id, view] of [["File", "file", f], ["Edge", "edge", d]]) {
+    setDot($("login" + name).querySelector(".dot"), view.dot);
+    $(id + "State").textContent = view.label;
+    $(id + "Detail").textContent = view.detail;
+    setDot($("pf" + name + "Dot"), view.dot);
+    $("pf" + name).textContent = view.label;
+  }
+  $("pfSigninHint").textContent = hint;
+  $("btnCheckSaved").hidden = !st.authed;
+  $("btnCheckSaved").disabled = !!st.task || lg.checking === "file";
+  $("btnRetryEdge").disabled = !!st.task || lg.checking === "device";
+  const eb = st.export_browser || {};
+  setDot($("exportBrowserDot"), dot);
+  $("exportBrowserText").textContent = st.authed ? eb.cls_label || "—" : "Microsoft Edge";
+  $("exportBrowserInd").title = hint + (st.authed && eb.fast ? " Fast mode: " + eb.fast : "");
+}
+
+// Serialize header changes so a quick source + environment change cannot
+// arrive backwards on separate bridge threads. Always wait for the last
+// selection before exporting. A failed save must restore the actual target.
+let siteSaved = Promise.resolve(true);
+let confirmedSite;
+let siteActionPending = false;
+let selectionRevision = 0;
+async function withSavedSite(action) {
+  // A run must never race the next selector change, even on slow disks.
+  if (siteActionPending) return;
+  siteActionPending = true;
+  $("selSource").disabled = $("selEnv").disabled = true;
+  const revision = selectionRevision;
+  try {
+    if (!(await siteSaved)) return;
+    if (selectionRevision !== revision) {
+      showMessage("info", "Selection changed", "Check the new environment and try again.");
+      return;
+    }
+    return await action();
+  } finally {
+    siteActionPending = false;
+    $("selSource").disabled = $("selEnv").disabled = !!S.st?.task;
+  }
+}
+function changeSite() {
+  selectionRevision++;
+  const source = $("selSource").value, environment = $("selEnv").value;
+  if (!confirmedSite) confirmedSite = S.init.site;
+  renderEnvAccess();
+  renderPreflight();
+  siteSaved = siteSaved.then(async () => {
+    let result;
+    try { result = await api.set_site(source, environment); }
+    catch (err) { result = { error: String(err) }; }
+    if (result && result.ok) {
+      confirmedSite = { source, environment };
+      return true;
+    }
+    if ($("selSource").value === source && $("selEnv").value === environment) {
+      $("selSource").value = confirmedSite.source;
+      $("selEnv").value = confirmedSite.environment;
+      renderEnvAccess();
+      renderPreflight();
+      showMessage("error", "Selection didn’t change", result?.error || "The last saved selection has been restored.");
+    }
+    return false;
+  });
+  // A failed choice cancels a click already waiting on it. A later click
+  // can proceed using the restored selection.
+  const saved = siteSaved;
+  saved.then(() => { if (saved === siteSaved) siteSaved = Promise.resolve(true); });
+}
+
 function renderState() {
   const st = S.st;
   if (!st) return;
 
-  // auth status + login button
-  setDot($("authDot"), st.auth_dot);
-  $("authText").textContent = st.auth_text;
-
-  // the two sign-in paths, separately (saved file vs Edge one-click)
-  const lg = st.logins || {};
-  const file = lg.file || {};
-  setDot($("loginFile").querySelector(".dot"), file.valid ? "ok" : "unknown");
-  $("loginFile").title = file.valid
-    ? "Saved login file: valid" + (file.age_h != null ? ` (saved ${file.age_h} h ago)` : "")
-      + ". Captured via Chrome / Built-in Chromium; used by exports and required for fast mode."
-    : "No saved login file. Sign in (Chrome / Built-in Chromium) to save one — required for fast mode.";
-  const dev = lg.device || {};
-  setDot($("loginEdge").querySelector(".dot"),
-         dev.ok ? "ok" : dev.reason ? "bad" : dev.primed ? "warn" : "unknown");
-  let edgeTitle = dev.ok
-    ? "Edge one-click sign-in: working (proven this session). Exports can sign themselves in without a saved file."
-    : dev.primed
-      ? "Edge one-click sign-in: set up (the Edge sign-in profile exists) — it's verified the first time something signs in this session."
-      : "Edge one-click sign-in: not used on this PC yet. It is tried by itself the first time an export runs without a saved login.";
-  if (dev.reason && !dev.ok) edgeTitle += `\n\nLast attempt: ${dev.reason}`;
-  $("loginEdge").title = edgeTitle;
-  // M1-E/G6: the last device sign-in failure, shown in the popover so a dark chip
-  // explains itself; the Retry button re-runs the silent path.
-  const edgeReason = $("edgeReason");
-  if (edgeReason) {
-    const show = !!dev.reason && !dev.ok;
-    edgeReason.classList.toggle("hidden", !show);
-    edgeReason.textContent = show ? dev.reason : "";
-  }
-  const retry = $("btnRetryEdge");
-  if (retry) retry.disabled = st.task != null || st.login_phase != null;
-
-  // Export-browser indicator: what will actually do the exporting right now.
-  const eb = st.export_browser || {};
-  setDot($("exportBrowserDot"), eb.dot || "unknown");
-  $("exportBrowserText").textContent = eb.cls_label || "—";
-  $("exportBrowserInd").title = eb.normal
-    ? `Normal export: ${eb.normal}\nFast mode: ${eb.fast}`
-      + "\nMicrosoft Edge is used for one-click sign-in and as a fallback."
-      + "\nChange it under Settings ▸ Export browser."
-    : "";
+  renderSignIn(st);
 
   const bl = $("btnLogin"), blc = $("btnLoginCancel");
   const phase = st.login_phase;
   const labels = { starting: "Signing in…", saving: "Saving…", cancelling: "Cancelling…" };
   if (phase === "open") {
-    $("btnLoginLabel").textContent = "I've finished logging in";
+    $("btnLoginLabel").textContent = "I've signed in";
     bl.disabled = false;
     blc.classList.remove("hidden");
   } else {
     $("btnLoginLabel").textContent = labels[phase] || st.login_label;
     bl.disabled = phase != null || st.task != null;
-    blc.classList.add("hidden");
+    blc.classList.toggle("hidden", phase !== "starting");
   }
 
   // readiness checks
@@ -478,7 +583,7 @@ function renderState() {
     const browserOk = browsers.length === 0 || browsers.some((s) => s === "ok");
     const othersOk = others.every((s) => s === "ok");
     if (anyPending) { rdot = "busy"; rtext = "Checking…"; }
-    else if (browserOk && othersOk) { rdot = "ok"; rtext = "Ready"; }
+    else if (browserOk && othersOk) { rdot = "ok"; rtext = "Setup ready"; }
     else { rdot = "bad"; rtext = "Check setup"; }
   }
   setDot($("readyDot"), rdot);
@@ -487,6 +592,7 @@ function renderState() {
   // config inputs lock while any task runs
   const locked = st.task != null;
   applyLockState(locked);
+  updateReportCount();
   $("btnChromiumCancel").classList.toggle("hidden", st.task !== "chromium");
   $("btnValidateCancel").classList.toggle("hidden", st.task !== "validate");
   // fast mode: needs a saved login (device sign-in runs one browser at a time)
@@ -497,11 +603,17 @@ function renderState() {
   fastCb.closest(".fast-toggle").classList.toggle("disabled", !fastAllowed);
   $("fastWorkers").disabled = !fastAllowed || !fastCb.checked;
   $("fastHint").textContent = st.authed
-    ? "Faster, but heavier on your PC; 3–4 recommended. Per-route Skip is off in fast mode. "
-      + "Runs in the Built-in Chromium / Google Chrome (not Microsoft Edge)."
-    : "Fast mode needs a saved login — automatic sign-in runs one browser at a time. Log in first to enable it.";
+    ? "Start with 3–4 browsers. Fast mode uses more memory and turns off Skip route. "
+      + "Uses Built-in Chromium or Google Chrome."
+    : "Fast mode needs a saved sign-in. Edge automatic sign-in runs one browser at a time.";
 
-  // action buttons
+  // Keep the action row to one line when idle, especially at high DPI.
+  for (const [id, task] of [
+    ["btnSkip", "export"], ["btnPause", "export"], ["btnCancelExport", "export"],
+    ["btnCancelCons", "consolidate"], ["btnCancelCompare", "compare"],
+    ["btnPauseBatch", "batch"], ["btnCancelBatch", "batch"],
+  ]) $(id).hidden = st.task !== task;
+  $("btnSaveReport").hidden = locked || !st.can_save_report;
   $("btnSkip").disabled = !(st.task === "export" && !st.fast_run);
   // B1: Pause works in fast mode too (every browser parks between routes),
   // unlike Skip. The button toggles label + icon from the Python-owned state.
@@ -523,16 +635,17 @@ function renderState() {
   // its rows grey from `body.busy`. The fast toggles stay here — unlike the 98
   // option rows, only 3 of the 8 `.fast-toggle`s grey on lock, so a blanket
   // ancestor rule would catch five that must not dim.
-  $("batchFast").disabled = locked;
-  $("batchFast").closest(".fast-toggle").classList.toggle("disabled", locked);
-  $("batchWorkers").disabled = locked || !$("batchFast").checked;
+  if (!st.authed) $("batchFast").checked = false;
+  $("batchFast").disabled = !fastAllowed;
+  $("batchFast").closest(".fast-toggle").classList.toggle("disabled", !fastAllowed);
+  $("batchWorkers").disabled = !fastAllowed || !$("batchFast").checked;
   $("batchAutoConsolidate").disabled = locked;
   $("batchAutoConsolidate").closest(".fast-toggle").classList.toggle("disabled", locked);
   renderBatchResume(st.batch_resume);
   const bp = $("batchProgress");
   if (st.batch && st.batch.total) {
     bp.hidden = false;
-    bp.textContent = `Environment ${(st.batch.done || 0) + 1} of ${st.batch.total}: ${st.batch.label || ""}`;
+    bp.textContent = `Environment ${batchPosition(st.batch)} of ${st.batch.total}: ${st.batch.label || ""}`;
   } else { bp.hidden = true; }
   $("btnCancelCompare").disabled = st.task !== "compare";
   // CMP-AUD-079: keep the running comparison's Cancel reachable — lock the Compare
@@ -637,6 +750,7 @@ function renderCompletion() {
 // chip on each Settings address row, and the title-bar aggregate.
 const ENV_ACCESS_BADGE = {
   ok:          { dot: "ok",   text: "OK" },
+  listed:      { dot: "ok",   text: "Signed in" },
   unverified:  { dot: "warn", text: "Couldn't verify" },
   reports_off: { dot: "warn", text: "Reports limited" },
   no_reports:  { dot: "bad",  text: "No report data" },
@@ -683,16 +797,18 @@ function renderEnvAccess() {
     txt.textContent = `Checking ${done}/${total}…`;
     btn.title = "Environment check running — verdicts land next to each address in Settings";
   } else {
-    const ok = entries.filter((e) => e.status === "ok").length;
-    const onlyLimited = entries.every((e) =>
-      e.status === "ok" || e.status === "reports_off" || e.status === "unverified");
-    setDot(dot, ok === total ? "ok" : onlyLimited ? "warn" : "bad");
-    txt.textContent = `Envs ${ok}/${total}`;
     const lines = entries.filter((e) => e.status !== "ok")
       .map((e) => `${e.label}: ${(ENV_ACCESS_BADGE[e.status] || ENV_ACCESS_BADGE.error).text}`);
     if (entries.length < total) lines.push(`${total - entries.length} not checked`);
     btn.title = lines.length ? lines.join("\n")
       : "Sign-in and report data verified on every environment";
+    // Distinguish an untested site from one with some reports unavailable.
+    const checked = entries.length;
+    const accessible = entries.filter((e) => ["ok", "listed", "reports_off"].includes(e.status)).length;
+    const limited = entries.some((e) => e.status === "reports_off");
+    const issue = entries.some((e) => !["ok", "listed", "reports_off", "unverified"].includes(e.status));
+    txt.textContent = checked < total ? `${checked}/${total} checked` : `${accessible}/${total} accessible`;
+    setDot(dot, issue ? "bad" : limited || accessible < checked ? "warn" : "ok");
   }
   const last = entries.map((e) => e.checked_at).filter(Boolean).sort().pop();
   $("envScanStamp").textContent = last ? `Last checked ${last}`
@@ -836,40 +952,64 @@ function renderDays(days) {
   // selDay (the consolidate day picker) is populated by refreshConsDest from the
   // PER-REPORT filtered list (days where that report was actually exported); a
   // global day-set change just re-triggers it.
-  refreshConsDest();
-  if (compareKind() === "folders") renderCompareDirs();
+  if (S.tab === "consolidate") refreshConsDest();
+  if (S.tab === "compare" && !$("compareClassic").classList.contains("hidden")) renderCompareKind();
 }
 
 // Fill the consolidate day dropdown from `days`, preserving the current pick when
-// it survives the new list. Returns true when the selected value changed.
-function populateDayPicker(days) {
+// it survives the new list.
+function populateDayPicker(days, legacy) {
   const sel = $("selDay");
   const prev = sel.value;
   sel.textContent = "";
   const values = days.length ? days : [""];
   values.forEach((d) => {
     const o = document.createElement("option");
-    o.value = d; o.textContent = d || LEGACY_DAY_LABEL;
+    o.value = d; o.textContent = d || (legacy ? LEGACY_DAY_LABEL : "No exports for this report");
     sel.appendChild(o);
   });
   sel.value = [...sel.options].some((o) => o.value === prev) ? prev : values[0];
-  return sel.value !== prev;
+}
+
+function syncConsControls() {
+  const locked = !!(S.st && S.st.task);
+  const start = $("btnStartCons");
+  start.disabled = $("selDay").disabled = locked || !!S.consBlocked;
+  start.title = S.consBlocked || (locked ? "Wait for the running task or cancel it." : "");
+  $("btnOpenConsFolder").disabled = !!S.consBlocked;
 }
 
 let consDestSeq = 0;
 async function refreshConsDest() {
   const seq = ++consDestSeq;
-  const day = selectedDay();
-  const info = await api.consolidate_info(consChoice(), day);
+  const key = consChoice();
+  let day = selectedDay(), info;
+  S.consBlocked = "Looking for exports…";
+  syncConsControls();
+  try {
+    info = await api.consolidate_info(key, day);
+    if (seq !== consDestSeq) return;
+    // A run folder may have been moved or deleted since the last visit.
+    if (day && info && info.error) {
+      day = null;
+      info = await api.consolidate_info(key, day);
+    }
+  } catch (e) { info = { error: String(e) }; }
   if (seq !== consDestSeq) return;          // a newer request superseded this one
+  const error = !info || info.error || !info.dest_dir;
+  if (error) info = {days: [], error: (info && info.error) || "Couldn't read the export folders."};
   // Repopulate the day picker from the report-filtered list. If the prior pick
   // isn't valid for this report the selected day changes, so re-resolve dest.
   if (Array.isArray(info.days)) {
-    const changed = populateDayPicker(info.days);
-    if (changed && selectedDay() !== day) { refreshConsDest(); return; }
+    populateDayPicker(info.days, info.legacy);
+    if (!error && selectedDay() !== day) return refreshConsDest();
   }
-  $("consDest").textContent = info.dest_dir;
-  $("consDest").title = info.dest_dir;
+  const empty = Array.isArray(info.days) && !info.days.length && !info.legacy;
+  S.consBlocked = info.error || (empty ? "Export this report first or pick another report." : "");
+  $("consDaySection").querySelector(".hint").textContent = S.consBlocked
+    || (info.legacy ? "From the original output folder" : "(newest first)");
+  $("consDest").textContent = empty ? "—" : info.dest_dir;
+  $("consDest").title = empty ? "" : info.dest_dir;
   // The one dropped-input report (TSN Highway Log (PDF), whose district PDFs come
   // from OUTSIDE the app) reads a fixed input folder, not a dated export run — so
   // it advertises where the files go AND the "Export day" picker is meaningless for
@@ -881,6 +1021,7 @@ async function refreshConsDest() {
   $("consDaySection").classList.toggle("hidden", dropped);   // hide the day picker
   const row = $("consInputRow");
   if (dropped) {
+    $("selDay").textContent = "";   // a hidden day must not follow a TSN drop
     $("consInputNote").textContent = info.input_note;
     $("consInputDir").textContent = info.input_dir;
     $("consInputDir").title = info.input_dir;
@@ -888,6 +1029,7 @@ async function refreshConsDest() {
   } else {
     row.classList.add("hidden");
   }
+  syncConsControls();
   renderPreflight();
 }
 
@@ -904,7 +1046,7 @@ function renderProgress(p) {
   const withinRun = ((p.report_i || 1) - 1 + within) / (p.report_n || 1);
   const b = S.st && S.st.batch;
   const overall = (S.runMode === "batch" && b && b.total)
-    ? Math.min(1, (b.done + withinRun) / b.total)
+    ? Math.min(1, (Math.max(b.done, batchPosition(b) - 1) + withinRun) / b.total)
     : withinRun;
   const isBatch = S.runMode === "batch" && b && b.total;
   const pct = Math.round(Math.max(0, Math.min(1, overall)) * 100);
@@ -924,7 +1066,7 @@ function renderProgress(p) {
     : (p.total ? `${p.done}/${p.total} routes` : "Starting…");
   let primary, secondary;
   if (isBatch) {
-    primary = `Environment ${(b.done || 0) + 1} of ${b.total} · ${b.label || ""}`;
+    primary = `Environment ${batchPosition(b)} of ${b.total} · ${b.label || ""}`;
     secondary = [reportPart, routePart].filter(Boolean).join("   ·   ");
   } else {
     primary = reportPart || "Exporting";
@@ -952,7 +1094,7 @@ function syncBatchHeadline() {
   const b = S.st && S.st.batch;
   if (!b || !b.total) return;
   $("progressText").textContent =
-    `Environment ${(b.done || 0) + 1} of ${b.total} · ${b.label || ""}`;
+    `Environment ${batchPosition(b)} of ${b.total} · ${b.label || ""}`;
   renderBatchSteps(b.steps || []);
   const key = `${b.src || ""}-${b.env || ""}`;
   if (key !== S.curEnvKey) {
@@ -1051,6 +1193,8 @@ function endRunUi() {
   if (S.elapsedTimer) { clearInterval(S.elapsedTimer); S.elapsedTimer = null; }
   if (S.elapsedStart) $("progressElapsed").textContent = fmtElapsed(Date.now() - S.elapsedStart);
   S.elapsedStart = null;
+  if (preview?.worker > 0 && preview.waiting)
+    showPreviewEvent({ w: preview.worker, note: "The export ended before the screenshot was available." });
   S.runMode = null;
   S.curEnvKey = null;
   S.stepsSig = null;
@@ -1120,6 +1264,9 @@ function flushViewRefresh() {
   _viewRefresh = null;
   if (!req) return;
   const onCompare = (g) => S.tab === "compare" && S.compareGroup === g;
+  if (req.runEnded && S.tab === "consolidate") refreshConsDest();
+  if (req.runEnded && S.tab === "compare" && !$("compareClassic").classList.contains("hidden"))
+    renderCompareKind();
   if (S.tab === "everything") {
     if (req.runEnded) renderBatchLibrary();
     if (S.everySub === "matrix") renderMatrix();
@@ -1186,6 +1333,10 @@ function dispatch(events) {
         case "log": appendLog(ev.text); sawLog = true; break;
         case "progress":
           if (S.runMode === "export" || S.runMode === "batch") renderProgress(ev.p);
+          break;
+        case "worker_count":
+          if (S.workers !== ev.workers && (S.runMode === "export" || S.runMode === "batch"))
+            buildWorkerStrip(ev.workers);
           break;
         case "wstatus": updateWorkerStatus(ev.w, ev.text); break;
         case "preview": showPreviewEvent(ev); break;
@@ -1269,6 +1420,9 @@ function bindEvents() {
     if (col) col.scrollTop = 0;
     $("panelTitle").textContent = TABS[tab].title;
     $("panelSub").textContent = TABS[tab].sub;
+    // A report may have been exported into an already listed day.
+    if (tab === "consolidate") refreshConsDest();
+    if (tab === "compare" && !$("compareClassic").classList.contains("hidden")) renderCompareKind();
     if (tab === "arcgis") {
       renderArcgisTab();
       // State pushes skip this tab while it is hidden, so bring its Cancel /
@@ -1454,24 +1608,23 @@ function bindEvents() {
   document.body.addEventListener("change", debouncedPreflight);
   document.body.addEventListener("input", debouncedPreflight);
 
-  $("selSource").onchange = () => {
-    api.set_site($("selSource").value, $("selEnv").value);
-    renderEnvAccess();          // re-aim the Export tab's availability flags
-  };
-  $("selEnv").onchange = () => {
-    api.set_site($("selSource").value, $("selEnv").value);
-    renderEnvAccess();
-  };
+  $("selSource").onchange = $("selEnv").onchange = changeSite;
   $("btnRecheck").onclick = () => api.start_checks();
 
-  $("btnLogin").onclick = () => {
-    if (S.st && S.st.login_phase === "open") api.finish_login();
-    else api.start_login();
+  const signInAction = async (action) => {
+    const result = await withSavedSite(action);
+    if (result && result.error) showMessage("info", "Sign-in", result.error);
   };
+  $("btnLogin").onclick = () => signInAction(() => S.st && S.st.login_phase === "open"
+    ? api.finish_login() : api.start_login());
   $("btnLoginCancel").onclick = () => api.cancel_login();
-  $("btnRetryEdge").onclick = async () => {
-    const r = await api.retry_edge_signin();
-    if (r && r.error) showMessage("info", "Retry Edge sign-in", r.error);
+  $("btnRetryEdge").onclick = () => signInAction(() => api.retry_edge_signin());
+  $("btnCheckSaved").onclick = () => signInAction(() => api.check_saved_signin());
+  $("btnSigninDetails").onclick = (event) => {
+    event.stopPropagation();
+    closeAllPopovers();
+    $("authChip").focus();
+    $("authChip").click();
   };
   $("btnUpdate").onclick = onUpdateClick;
   $("appVersion").onclick = () => api.check_updates();
@@ -1496,7 +1649,7 @@ function bindEvents() {
   $("btnSaveReportDone").onclick = saveRunReport;
   $("btnOpenRunFolder").onclick = () => api.open_run_folder();
   $("btnRetryFailed").onclick = async () => {
-    const res = await api.retry_failed();
+    const res = await withSavedSite(() => api.retry_failed());
     if (res && res.error) showMessage("info", "Nothing to retry", res.error);
   };
 
@@ -1537,7 +1690,7 @@ function bindEvents() {
     if (res && res.error) showMessage("error", "Could not save the bundle", res.error);
   };
   $("btnSiteCapture")?.addEventListener("click", async () => {
-    const res = await api.capture_site_source();
+    const res = await withSavedSite(() => api.capture_site_source());
     if (res && res.error) showMessage("error", "Can't capture right now", res.error);
     // Progress + the saved-folder summary arrive via run_started/log events.
   });
@@ -1555,7 +1708,7 @@ function bindEvents() {
     if (res && res.error) showMessage("error", "Couldn't revert", res.error);
   };
   $("btnCheckEnvs").onclick = async () => {
-    const res = await api.check_environments();
+    const res = await withSavedSite(() => api.check_environments());
     if (res && res.error) showMessage("info", "Can't check right now", res.error);
   };
   $("btnCheckEnvsCancel").onclick = () => api.cancel_run();
@@ -1579,12 +1732,15 @@ function bindEvents() {
   $("btnOpenOutput2").onclick = () => api.open_output_folder();
   $("btnClearLogin").onclick = async () => {
     const ok = await showConfirm({
-      title: "Forget the saved login?",
+      title: "Forget the saved sign-in?",
       message: "The saved session file will be deleted; the next export will need "
         + "a fresh sign-in (or automatic device sign-in, where available).",
-      confirmLabel: "Forget login",
+      confirmLabel: "Forget sign-in",
     });
-    if (ok) api.clear_saved_login();
+    if (ok) {
+      const result = await api.clear_saved_login();
+      if (result?.error) showMessage("error", "Couldn’t remove saved sign-in", result.error);
+    }
   };
   $("btnDeleteReports").onclick = deleteAllReports;
   $("btnVerifyEnv").onclick = verifyEnvironment;
@@ -1685,7 +1841,6 @@ async function boot(realApi) {
     bindEvents();
     S.st = S.init.state;
     renderState();
-    refreshConsDest();
   } catch (e) {
     // A script that never arrived, or a fault in the first paint, used to leave
     // a half-built window with nothing on it to say so. Say so, and put the

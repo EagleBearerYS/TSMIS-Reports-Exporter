@@ -18,7 +18,7 @@ import owned_dir
 import safe_delete
 from common import BROWSER_CHANNELS, CHANNEL_LABELS, check_browsers
 from events import Events
-from paths import (DOWNLOADED_BROWSERS_DIR, FAILURES_DIR,
+from paths import (DOWNLOADED_BROWSERS_DIR, FAILURES_DIR, probe_writable,
                    OUTPUT_ROOT, parse_run_folder)
 
 log = logging.getLogger("tsmis.gui")
@@ -776,9 +776,7 @@ class UpdateWorker(threading.Thread):
 def _check_output():
     try:
         OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
-        probe = OUTPUT_ROOT / ".write_test"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
+        probe_writable(OUTPUT_ROOT)
         return ("ok", "Output folder: writable")
     except Exception:
         return ("bad", "Output folder: NOT writable")

@@ -141,7 +141,7 @@ def _results_path():
 
 def load_results():
     """{"<oldest>|<middle>|<newest>|<source>|<row>": {built_at_mtime,
-    completion, input_fingerprint, producer_versions}} — what each cell was
+    completion, counts_generation, input_fingerprint, producer_versions}} — what each cell was
     built from."""
     p = output_state.named_read_file(td_root(), _RESULTS_FILE)
     try:
@@ -157,10 +157,11 @@ def load_results():
 
 
 def record_result(days, source, row_key, built_at_mtime, completion,
-                  input_fingerprint, commit_guard=None):
+                  input_fingerprint, counts_generation, commit_guard=None):
     data = load_results()
     data[_result_key(days, source, row_key)] = {
         "built_at_mtime": built_at_mtime, "completion": completion,
+        "counts_generation": counts_generation,
         "input_fingerprint": input_fingerprint,
         "producer_versions": matrix.producer_identity(),
     }
@@ -228,20 +229,6 @@ def _counts_view(counts):
                       for pair, p in counts.pairs().items()}}
 
 
-def _record_current(rec, built_mtime):
-    """True when the results cache holds this very workbook's record (its mtime
-    and an input fingerprint) — without it nothing certifies what the cell read."""
-    if not isinstance(rec, dict) or built_mtime is None:
-        return False
-    try:
-        recorded = float(rec.get("built_at_mtime"))
-    except (TypeError, ValueError, OverflowError):  # silent-ok: a malformed stamp makes the record unusable
-        return False
-    fingerprint = rec.get("input_fingerprint")
-    return (abs(recorded - built_mtime) < matrix._MTIME_TOL_S
-            and isinstance(fingerprint, str) and bool(fingerprint))
-
-
 def cell_state(out_path, sides, rec, fp_folders=()):
     """{supported, built, stale, reason, missing_side, missing_sides, completion,
     three_day} for one cell. Freshness rides the shared `matrix._staleness` (the
@@ -254,16 +241,20 @@ def cell_state(out_path, sides, rec, fp_folders=()):
     st["missing_sides"] = missing
     for key in ("verdict", "diff_cells", "one_sided"):
         st.pop(key, None)
-    if st["built"] and not st["stale"] and not _record_current(rec, built_mtime):
-        st["stale"], st["reason"] = True, "cache_missing_or_mismatched"
-    counts = three_day.read_counts(out_path) if st["built"] else None
-    if st["built"] and counts is None:
-        st["stale"], st["reason"] = True, "outcome_missing"
-    if counts is not None:
-        st["three_day"] = _counts_view(counts)
-        st["completion"] = counts.completion
-        if not st["stale"] and counts.completion != "complete":
-            st["stale"], st["reason"] = True, "partial"
+    if not st["built"]:
+        return st
+    generation = consolidation_meta.cached_counts_generation(rec, built_mtime)
+    if generation is None:
+        st.update(stale=True, reason="cache_missing_or_mismatched", completion=None)
+        return st
+    counts = three_day.read_counts(out_path, generation=generation)
+    if counts is None or counts.completion != rec.get("completion"):
+        st.update(stale=True, reason="outcome_missing", completion=None)
+        return st
+    st["three_day"] = _counts_view(counts)
+    st["completion"] = counts.completion
+    if not st["stale"] and counts.completion != "complete":
+        st["stale"], st["reason"] = True, "partial"
     return st
 
 
@@ -271,8 +262,8 @@ def cell_state(out_path, sides, rec, fp_folders=()):
 # the snapshot the GUI renders (pure filesystem read)
 # --------------------------------------------------------------------------- #
 def matrix_snapshot(source, sets, hidden=None, row_order=None, now=None, today=None):
-    """Full render model for the Three Days matrix. Pure stat — counts come from
-    each workbook's sidecar, no workbook opened. `sets` is the set ids the user
+    """Full render model for the Three Days matrix. Counts come from each
+    workbook's content-bound sidecar. `sets` is the set ids the user
     added; invalid ones are dropped."""
     now = now if now is not None else time.time()
     today = today if today is not None else today_str()
@@ -391,5 +382,6 @@ def build_cell(source, set_key, row_key, events, commit_guard=None,
                       result.completion,
                       matrix._fingerprint_for_record(fp_before, folders,
                                                      out_path.name, events),
+                      result.producer_extra["counts_generation"],
                       commit_guard=commit_guard)
     return result

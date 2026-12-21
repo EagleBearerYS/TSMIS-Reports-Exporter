@@ -38,7 +38,7 @@ function tdCellContent(cmp, days) {
   const attempt = mxAttemptNote(cmp);
   if (attempt) {
     const inner = tdCellContent({ ...cmp, last_attempt: null }, days);
-    return { cls: inner.cls, main: inner.main, warn: attempt.warn,
+    return { ...inner, warn: attempt.warn,
              sub: inner.sub ? `${inner.sub} · ${attempt.note}` : attempt.note,
              title: attempt.why || inner.title };
   }
@@ -51,7 +51,9 @@ function tdCellContent(cmp, days) {
   }
   if (!cmp.built) return { cls: "mx-unbuilt", main: "not built", sub: "build it to compare" };
   const t = cmp.three_day;
-  if (!t) return { cls: "mx-stale", main: "re-run", sub: "outcome unknown" };
+  if (!t || !["complete", "partial"].includes(cmp.completion)
+      || ![t.changed, t.two_day, t.added, t.removed, t.middle_only].every(Number.isFinite))
+    return mxUnverifiedCounts();
   const main = `${tdNum(t.newest)} changed ${short[2]}`;
   const parts = [`${tdNum(t.middle)} changed ${short[1]}`];
   if (t.back) parts.push(`${tdNum(t.back)} back`);
@@ -79,8 +81,7 @@ function tdCellContent(cmp, days) {
   if (cmp.completion === "partial")
     return { cls: "mx-partial", main: "partial", sub: `${main} observed — refresh`, title };
   if (cmp.stale) return { cls: "mx-stale", main, sub: "stale — refresh", title };
-  const moved = (t.changed || 0) + (t.two_day || 0) + (t.added || 0) + (t.removed || 0)
-    + (t.middle_only || 0);
+  const moved = t.changed + t.two_day + t.added + t.removed + t.middle_only;
   if (moved === 0)
     return { cls: "mx-match", main: "✓ no change", sub: "the same on all three days", title };
   return { cls: moved >= MX_HI ? "mx-diff-hi" : "mx-diff-lo", main, sub: parts.join(" · "), title };
@@ -184,7 +185,7 @@ async function renderThreeDayMatrix() {
   grid.textContent = "";
   if (!snap.rows.length) {
     mxNoRows(grid);
-    wireThreeDayFooter();
+    wireThreeDayFooter(snap);
     updateThreeDayMatrixProgress();
     return;
   }
@@ -196,7 +197,7 @@ async function renderThreeDayMatrix() {
       + "report is then compared across the three: what changed on the newest day, what "
       + "changed on the middle day and stayed, and what changed and went back.";
     grid.appendChild(empty);
-    wireThreeDayFooter();
+    wireThreeDayFooter(snap);
     updateThreeDayMatrixProgress();
     return;
   }
@@ -263,6 +264,7 @@ async function renderThreeDayMatrix() {
       const sub = document.createElement("div"); sub.className = "mx-sub";
       const v = tdCellContent(cmp, s.days);
       cell.classList.add(v.cls); main.textContent = v.main; sub.textContent = v.sub;
+      if (v.unverified) cell.classList.add("mx-unverified");
       if (v.warn) cell.classList.add(v.warn);
       const exports = (c.exports || []).map((e) =>
         `\n  ${e.date}: ${e.present ? "exported " + fmtAge(e.age_seconds) : "not exported"}`).join("");
@@ -289,22 +291,14 @@ async function renderThreeDayMatrix() {
     });
   });
 
-  wireThreeDayFooter();
+  wireThreeDayFooter(snap);
   syncThreeDayMatrixFormulas();
   updateThreeDayMatrixProgress();
 }
 
-function wireThreeDayFooter() {
-  $("btnThreeDayBuildAll").onclick = async () => {
-    const r = await api.rebuild_three_day_matrix("all");
-    if (r && r.nothing) showMessage("info", "Nothing to build", "Add three exported days first: a cell needs the report exported on all three.");
-    else if (r && r.error) showMessage("error", "Can't build", r.error);
-  };
-  $("btnThreeDayRebuildAll").onclick = async () => {
-    const r = await api.rebuild_three_day_matrix("stale");
-    if (r && r.nothing) showMessage("info", "Up to date", "Every three-day comparison is current.");
-    else if (r && r.error) showMessage("error", "Can't rebuild", r.error);
-  };
+function wireThreeDayFooter(snap) {
+  mxBuildButtons(snap, "ThreeDay", (scope) => api.rebuild_three_day_matrix(scope),
+    "Check that at least one report was exported on all three days.");
   $("btnOpenThreeDayComparisons").onclick = async () => {
     const r = await api.open_three_day_comparisons_folder();
     if (r && r.error) showMessage("error", "Can't open", r.error);

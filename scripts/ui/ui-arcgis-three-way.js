@@ -24,7 +24,7 @@ function twCellContent(cmp) {
   const attempt = mxAttemptNote(cmp);
   if (attempt) {
     const inner = twCellContent({ ...cmp, last_attempt: null });
-    return { cls: inner.cls, main: inner.main, warn: attempt.warn,
+    return { ...inner, warn: attempt.warn,
              sub: inner.sub ? `${inner.sub} · ${attempt.note}` : attempt.note,
              title: attempt.why || inner.title };
   }
@@ -37,8 +37,10 @@ function twCellContent(cmp) {
   }
   if (!cmp.built) return { cls: "mx-unbuilt", main: "not built", sub: "build it to compare" };
   const tw = cmp.three_way;
-  if (!tw) return { cls: "mx-stale", main: "re-run", sub: "outcome unknown" };
-  const rd = tw.report, miss = tw.missing_from_report || 0;
+  if (!tw || !["complete", "partial"].includes(cmp.completion)
+      || ![tw.report, tw.missing_from_report].every(Number.isFinite))
+    return mxUnverifiedCounts();
+  const rd = tw.report, miss = tw.missing_from_report;
   const main = `${twNum(rd)} report ≠`;
   const parts = [];
   if (miss) parts.push(`${twNum(miss)} missing`);
@@ -77,7 +79,7 @@ function renderThreeWaySides(snap) {
     const ok = tsnReady && b.built && !b.stale;
     if (ok) ready += 1;
     const chip = document.createElement("button");
-    chip.className = "agb-chip" + (ok ? " ok" : " warn");
+    chip.className = "agb-chip" + (ok && line.cls === "ok" ? " ok" : " warn");
     const label = (row.label || f).replace(/ \(PDF\)$/, "");
     chip.textContent = `${label} — TSN ${tsnReady ? "✓" : "missing"} · ArcGIS ${line.text}`;
     chip.title = (tsn && tsn[1].source_path ? `TSN: ${tsn[1].source_path}\n` : "TSN: not in the library\n")
@@ -154,7 +156,7 @@ async function renderThreeWayMatrix() {
   grid.textContent = "";
   if (!snap.rows.length) {
     mxNoRows(grid);
-    wireThreeWayFooter();
+    wireThreeWayFooter(snap);
     updateThreeWayMatrixProgress();
     return;
   }
@@ -165,7 +167,7 @@ async function renderThreeWayMatrix() {
     empty.textContent = "Add an export day from Matrix options to compare each Clean Road "
       + "export — Excel and PDF — with its TSN extract and its ArcGIS build at once.";
     grid.appendChild(empty);
-    wireThreeWayFooter();
+    wireThreeWayFooter(snap);
     updateThreeWayMatrixProgress();
     return;
   }
@@ -223,10 +225,10 @@ async function renderThreeWayMatrix() {
     rh.appendChild(top);
     const side = agBuildLine(b);
     const bl = document.createElement("div");
-    const warn = !tsn.ready || !b.built || b.stale;
+    const warn = !tsn.ready || side.cls !== "ok";
     bl.className = "mxrh-build" + (warn ? " warn" : " ok");
     const bt = document.createElement("span"); bt.className = "mxrh-buildtext";
-    bt.textContent = `TSN ${tsn.ready ? "✓" : "missing"} · ArcGIS ${b.asof ? "as of " + b.asof : side.text}`;
+    bt.textContent = `TSN ${tsn.ready ? "✓" : "missing"} · ArcGIS ${b.asof && side.cls === "ok" ? "as of " + b.asof : side.text}`;
     bt.title = (tsn.source_path ? `TSN: ${tsn.source_path}\n` : "TSN: not in the library\n")
       + `ArcGIS: ${side.text}` + (b.path ? `\n${b.path}` : "");
     bl.appendChild(bt);
@@ -251,6 +253,7 @@ async function renderThreeWayMatrix() {
       const sub = document.createElement("div"); sub.className = "mx-sub";
       const v = twCellContent(cmp);
       cell.classList.add(v.cls); main.textContent = v.main; sub.textContent = v.sub;
+      if (v.unverified) cell.classList.add("mx-unverified");
       if (v.warn) cell.classList.add(v.warn);
       const ed = c.export || {};
       cell.title = `${rlabel} — ${d}: TSMIS vs TSN vs ArcGIS\nExport: `
@@ -278,21 +281,13 @@ async function renderThreeWayMatrix() {
     });
   });
 
-  wireThreeWayFooter();
+  wireThreeWayFooter(snap);
   updateThreeWayMatrixProgress();
 }
 
-function wireThreeWayFooter() {
-  $("btnTwMxBuildAll").onclick = async () => {
-    const r = await api.rebuild_three_way_matrix("all");
-    if (r && r.nothing) showMessage("info", "Nothing to build", "Add an exported day, and make sure each report has its TSN extract and its ArcGIS build.");
-    else if (r && r.error) showMessage("error", "Can't build", r.error);
-  };
-  $("btnTwMxRebuildAll").onclick = async () => {
-    const r = await api.rebuild_three_way_matrix("stale");
-    if (r && r.nothing) showMessage("info", "Up to date", "Every three-way comparison is current.");
-    else if (r && r.error) showMessage("error", "Can't rebuild", r.error);
-  };
+function wireThreeWayFooter(snap) {
+  mxBuildButtons(snap, "TwMx", (scope) => api.rebuild_three_way_matrix(scope),
+    "Each report needs an export, a TSN extract and an ArcGIS build.");
   $("btnTwMxOpenComparisons").onclick = async () => {
     const r = await api.open_three_way_comparisons_folder();
     if (r && r.error) showMessage("error", "Can't open", r.error);

@@ -1,6 +1,8 @@
 # Comparison-perfection
 
-Last updated: 2026-07-22
+The audit ledger closes **246 of 246** findings through 2026-09-02.
+See [current comparison coverage](../../comparison-coverage.md) for code still
+to build and subsequent maintenance. The dated milestones below are historical.
 
 > ## ✅ COMPLETE — shipped as v0.28.0, merged to `main` (2026-07-22)
 >
@@ -8,7 +10,7 @@ Last updated: 2026-07-22
 > is the completion state and new work branches from it. Offline gate **152/152**, ruff
 > clean, frozen self-test PASSED on the exact shipped exe, CI green.
 >
-> **UPDATE 2026-08-20: every finding is CLOSED — 245 of 245.** Two more were found and
+> **2026-08-20 milestone · 245 of 245 closed at that date.** Two more were found and
 > fixed after this project shipped, both by the work that came next: **244** (v0.38.2 —
 > Highway Detail vs TSN was counting the paired-roadbed ditto convention as data;
 > statewide 174,837 → 160,347 differing cells, pairing untouched) and **245** (v0.39.1 —

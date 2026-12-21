@@ -1,17 +1,13 @@
 # Comparison audit findings ledger
 
-Last updated: 2026-08-20 (header reconciled — the audit-state paragraph below had gone
-stale: it still described a product-code freeze that lifted in v0.37.0 and pointed live
-status at `comparison-perfection-project.md`, which is archived. The index table was last
-reconciled against per-entry statuses on 2026-07-22 — the rows for 042/138/144/145 were
-stale-open and 242 was missing; **the per-entry Status line and the table must be updated
-TOGETHER when a finding closes**)
+**All 246 findings are closed.** The index and detailed entry for CMP-AUD-246
+record the Highway Sequence equate fix on 2026-09-02. The header was reconciled
+on 2026-12-21. No historical finding changed status.
 
-**ALL 245 FINDINGS ARE CLOSED.** The ledger is a project RECORD, not a worklist — read
-it to learn why a comparison behaves the way it does. The five that outlived the project
-were the Highway Detail pre-release block (133 · 142 · 186 · 192 + 045-HD), closed in
-v0.37.0 / v0.38.0 once the vendor released the report; 244 closed in v0.38.2 and 245 in
-v0.39.1. Open work now lives in [`docs/roadmap.md`](../../roadmap.md).
+This ledger records why comparison behavior changed. See [comparison coverage](../../comparison-coverage.md)
+for the current report matrix and [the roadmap](../../roadmap.md) for open work.
+Update a finding's Status line, index row and [completion plan](COMPLETION-PLAN.md)
+together if its status changes.
 
 Audit state: complete against executable behavior and available real data; Claude/Fable
 claims independently reconciled; Phase 1 safety remediation verified 98/98; Phase-2

@@ -21,7 +21,12 @@ Two engines share one per-route loop:
 
 ## The per-route loop
 
-`run_export` (sequential): start Playwright → `new_authed_browser(p)` → `navigate_with_auth` → `require_signed_in` → **`require_site_params(page)`** → `preflight(page, spec.label)` → loop over `routes` (default `ROUTES` from `common.py`). `require_site_params` is the Phase-3 **env backstop**: `navigate_with_auth` accepts the page after one corrective reload WITHOUT re-confirming env/src, so this raises `PreflightError` if the app is still on a different data source / environment than selected — otherwise wrong-env data would be written into a folder LABELED with the selected env and reported as success (it no-ops when the running env/src can't be determined). Mirrors the env-scan's `wrong_site` verdict. For each route:
+`run_export` starts Playwright and opens a [signed-in browser](auth-and-signin.md).
+`_confirm_initial_signin` checks sign-in and calls `require_site_params(page)`.
+If the site still reports a different source or environment, the app stops
+before writing to a folder labeled for the wrong target. After
+`preflight(page, spec.label, spec.data_value)`, the engine loops over the
+requested routes, defaulting to `ROUTES` from `common.py`.
 
 1. `_wait_while_paused(events)` — hold BETWEEN routes if paused (B1).
 2. `events.is_cancelled()` → break the loop cleanly.
@@ -136,6 +141,41 @@ ladder (a corrupt/locked/missing sidecar reads as conservative `partial`, never 
 launch, before any store is read). The Highway Log PDF consolidator escalates a `skipped_no_geometry`
 drop to `partial` (P1), so dropped-line output is never promoted as complete.
 
+## Export Everything recovery
+
+Each environment has an always-current folder under the destination saved
+with the batch. A report refresh writes to a fresh staging folder. Before
+replacing the live copy the worker checks that every requested route was
+accounted for and that the expected saved filenames are present. A skipped,
+failed or unreported route, an empty result across all routes, a cancelled run
+or a failed swap leaves the report pending and keeps any previous files.
+
+| What happened | What runs next |
+| --- | --- |
+| The site explicitly disabled a report | The next report in the same environment. Both requested editions of a disabled Excel/PDF pair stay pending. |
+| The report form is missing or ambiguous | The next environment. Unfinished work stays pending. |
+| Sign-in failed, the browser could not open or the site was unreachable | The batch stops and keeps its progress. Resolve the problem and choose **Resume batch**. |
+| An application report key is unknown, disabled or repeated | The entire selection is rejected before any report runs. The saved batch remains available to discard. |
+
+`batch_manifest.py` keeps the original selection. Each environment can also
+store `promoted` entries keyed by report edition and an `unavailable` list.
+On **Resume batch**, `BatchWorker` checks the site address, owned store and
+report folder identities, and file contents before reusing a saved export.
+An edited, missing or unverifiable report runs again. The unit of retry is a
+report edition, so a partial statewide export starts that edition afresh.
+This differs from resuming a dated export, which checks each route file.
+
+These fields extend the v2 manifest. Legacy v1 report positions still migrate
+to stable keys. Older manifests with environment-level progress keep finished
+environments and retry every selected edition in each pending environment.
+The GUI shows pending work under **Everything ▸ Refresh & export**, including
+after a restart. Discarding progress keeps saved workbooks.
+
+`build/check_batch_resume.py` runs the real manifest, staging, cleanup and
+promotion code with a simulated site and two temporary environment stores.
+It covers disabled reports, Edge fallback, changed inputs, interruption and
+restoration of the user's original target before the completion event.
+
 ## Engine module structure (v0.18.0 — `common.py` is a shim)
 
 `common.py` is now a **re-export shim** over an acyclic set of engine **leaf** modules (`auth_nav`,
@@ -223,7 +263,11 @@ A no-download `EmptyExport` is a **marker-independent** safety net: `is_empty` m
 
 ### `ReportUnavailableError` (greyed-out report, `cs-disabled`)
 
-The site greys a temporarily-disabled report's `<li>` with the `cs-disabled` class. `select_report` reads the option's classes and, if `cs-disabled` is present, raises `ReportUnavailableError` (a `PreflightError` subclass) with a "currently unavailable" message — caught **at preflight time**, BEFORE the inert dropdown click would stall ~30 s into a generic preflight failure. This is a preflight/select-report path, not a per-route loop fast-fail.
+The site marks a temporarily disabled report's `<li>` with `cs-disabled`.
+`select_report` raises `ReportUnavailableError` at preflight, before a click
+can stall on the disabled option. A regular export stops with the site's
+reason. [Export Everything](#export-everything-recovery) records the affected
+editions and continues with the next report.
 
 ---
 
@@ -267,11 +311,19 @@ Why a shared queue, not static route shards? A few routes (5, 99, 101…) take m
 
 Requested counts are clamped to `[1, MAX_WORKERS]` (`resolve_worker_count`); `requested=None` falls back to `TSMIS_FAST_WORKERS`, then the saved Settings default (`default_worker_count` → `settings.get("fast_workers")`). Turn on via `5. fast export…bat` (`TSMIS_FAST_WORKERS`) or the GUI "⚡ Fast mode" checkbox + spinner. `n` is also clamped to `min(n, total) or 1`.
 
-**Threading:** Playwright's sync API is thread-affine, so each worker owns its OWN `sync_playwright()` instance, browser, context, and page — nothing shared across threads except the work queue, a few `threading.Event`s (`stop`, `auth_failed`, `worker_crashed`), and per-worker `RunResult`s merged at the very end. Worker threads are named `export-w{n}`. A crashed worker never silently drops routes: the others keep draining, and any route with no recorded outcome is reconciled as `failed` after the join (the `_reconcile_unaccounted` helper). An `AuthError` in any worker sets `auth_failed` → re-raised as `AuthError` so the driver can clear the stale file and prompt a re-login.
+**Threading.** Each `export-w{n}` thread owns a Playwright instance, browser,
+context and page. Workers share a queue and stop signals. The engine merges
+their `RunResult` objects after joining the threads and checks for routes left
+unaccounted for with `_reconcile_unaccounted`. A worker's `AuthError` sets
+`auth_failed` and propagates after the join. See [Sign-in](auth-and-signin.md)
+for saved-session handling.
 
 **Reconciliation (Phase-3 fixes, locked by `check_parallel_reconcile.py`).** `_reconcile_unaccounted(routes, result, out_dir, spec, events, *, cancelled, worker_crashed)`: (a) it uses the lock-tolerant **`_can_resume`** (NOT the read-strict `_file_looks_complete`), so a route whose file the worker saved before crashing but the user has open in Excel (sharing-deny lock) is TRUSTED as present, not re-marked `failed` and needlessly re-downloaded; (b) it normally skips on a clean cancel (unreached routes are simply not-done, resume later) **but still runs when a worker CRASHED, even on cancel**, so a crash's orphaned route(s) always reach the run report instead of vanishing.
 
-**Device sign-in caps fast mode to 1 worker:** if there's no saved session, `new_authed_browser` falls back to the persistent Edge sign-in profile, which can only be open in ONE browser — so a requested `n > 1` is forced to 1 (with a log line). The GUI greys the Fast-mode checkbox without a saved login. See [auth-and-signin.md](auth-and-signin.md).
+**Device sign-in uses one browser.** Without an eligible saved session, the
+parallel entry points call the serial engine directly. A saved sign-in rejected
+before the first route can be retried once through Edge in the GUI. See
+[Sign-in](auth-and-signin.md).
 
 ### Parallel browsers AVOID managed Edge
 

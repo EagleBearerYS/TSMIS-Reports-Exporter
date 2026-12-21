@@ -55,8 +55,9 @@ BRIDGE = "\n".join(p.read_text(encoding="utf-8")
 # What the quick start tells a reader to click or look for, exactly as written
 # there. Each must exist in what the window can show.
 QUOTED = [
-    "Log in", "I've finished logging in", "Session ready",
-    "Automatic sign-in ready (no saved login needed)",
+    "Sign in", "Sign in again", "I've signed in", "Saved sign-in verified",
+    "Edge verified", "Check saved sign-in", "Check Edge sign-in",
+    "Forget saved sign-in", "Access denied", "Offline",
     "Start export", "Skip route", "Pause", "Cancel", "Open run folder",
     "Retry failed", "Start consolidation",
     "Consolidate each report when its export finishes",
@@ -65,7 +66,7 @@ QUOTED = [
     "Use main site", "TSMIS site addresses", "TSN reports", "Rebuild",
     "Rebuild all out of date", "Delete all reports", "Check for updates",
     "Restart to update", "Failure screenshots", "Output folder", "Logs",
-    "Refresh & export", "Comparison matrix",
+    "Refresh & export", "Resume batch", "Comparison matrix",
 ]
 
 

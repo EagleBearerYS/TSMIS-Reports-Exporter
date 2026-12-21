@@ -50,6 +50,7 @@ logging.disable(logging.CRITICAL)
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
 
+import gui_settings_api  # noqa: E402
 import gui_api  # noqa: E402
 import gui_worker as gw
 import gui_worker_env as gwe  # noqa: E402
@@ -223,7 +224,7 @@ def _envcheck(outcome):
 def _envscan():
     q = _Q()
     w = gw.EnvScanWorker(q, threading.Event())
-    w.check_one = lambda _page, src, env, _specs: {
+    w.check_one = lambda _page, src, env, _specs, **_options: {
         "key": f"{src}-{env}", "source": src, "environment": env,
         "label": "L", "status": "ok", "detail": "", "url": "", "reports": {}}
     with _patched((gwe, "has_valid_auth", lambda: False),     # -> 1 scanner, no parallel pre-check
@@ -235,23 +236,26 @@ def _envscan():
 
 def _batch(outcome):
     q = _Q()
-    manifest = {"steps": [{"src": "ssor", "env": "prod", "status": "pending"}],
-                "dest": None, "fast": False, "workers": 1, "auto_consolidate": False}
+    manifest = gw.batch_manifest.build(["ramp_summary"], [("ssor", "prod")],
+                                       False, 1, False, str(ROOT))
     w = gw.BatchWorker(manifest, q, threading.Event(), threading.Event(), threading.Event())
-    _spec = types.SimpleNamespace(label="Ramp Summary", subdir="ramp_summary")
-    w._specs = lambda: [_spec]
+    _spec = w._specs()[0]
+    w._proof = lambda *_a: "verified"
     w._step_views = lambda _s, _e: []
     if outcome == "success":
         # the env's one report exports COMPLETE -> env marked done -> batch_done.
         def rs(_self, _e, results):
-            results.append((_spec, types.SimpleNamespace(
+            result = types.SimpleNamespace(
                 saved=5, exists=[], empty=[], user_skipped=[], failed=[],
-                completion=gw.outcome.COMPLETE, artifact=gw.outcome.PROMOTED)))
+                completion=gw.outcome.COMPLETE, artifact=gw.outcome.PROMOTED)
+            results.append((_spec, result))
+            _self._batch_checkpoint([_spec], result, (1, 2))
     else:
         def rs(_self, _e, _r): raise gw.AuthError("no session")
     with _patched((gw.ExportWorker, "_run_specs", rs),
                   (gwx, "set_site", lambda *_a: None),
                   (gwx, "get_site", lambda: ("ssor", "prod")),
+                  (gw.batch_manifest, "save", lambda _m: None),
                   (gw.batch_manifest, "mark_done", lambda *_a: None),
                   (gw.batch_manifest, "is_complete", lambda _m: True)):
         w.run()
@@ -266,7 +270,7 @@ def _batch_invalid():
     q = _Q()
     manifest = {"version": 2, "reports": ["__removed__", "ramp_summary"],
                 "steps": [{"src": "ssor", "env": "prod", "status": "pending"}],
-                "dest": None, "fast": False, "workers": 1, "auto_consolidate": False}
+                "dest": str(ROOT), "fast": False, "workers": 1, "auto_consolidate": False}
     w = gw.BatchWorker(manifest, q, threading.Event(), threading.Event(),
                        threading.Event())
     with _patched((gwx, "set_site", lambda *_a: None),
@@ -323,10 +327,7 @@ def _matrix_tsn():
 
 # --- LoginWorker producer path (offline: fake Playwright, no auth-file write) ---
 class _AlwaysDone:
-    """A done-event that is permanently set: `_run_login_in_browser` CLEARS the
-    done event then waits on it, so a plain pre-set Event would be cleared and
-    hang. clear() is a no-op here -> wait() returns immediately, modelling an
-    instant "I've finished logging in" click."""
+    """Model a user who clicks "I've signed in" as soon as the browser opens."""
     def clear(self):
         pass
 
@@ -383,7 +384,7 @@ def _login(outcome):
     q = _Q()
     cancel = threading.Event()
     w = gw.LoginWorker(q, _AlwaysDone(), cancel)       # always "done" -> no hang
-    w._save_state = lambda _s: None                    # never write the auth file
+    w._save_state = lambda _s: True                    # never write the auth file
     patches = [(gwe, "get_preferred_channel", lambda: None),
                (gwe, "get_url", lambda: "https://tsmis/login")]
     if outcome == "device_ok":                         # EDGE fallback: no Chrome/Chromium opens
@@ -451,8 +452,8 @@ _SCENARIOS = [
 
 def test_producer_paths():
     print("producer path: each worker emits exactly one terminal, which frees the gate:")
-    orig_clear = gui_api.clear_auth
-    gui_api.clear_auth = lambda *_a, **_k: None         # the auth-error feed must not touch the file
+    orig_clear = gui_settings_api.clear_auth
+    gui_settings_api.clear_auth = lambda *_a, **_k: None         # the auth-error feed must not touch the file
     try:
         for worker, gate, expected, outcome, fn in _SCENARIOS:
             items = fn()
@@ -467,7 +468,7 @@ def test_producer_paths():
             a._handle(kind, payload)
             check(f"{worker} [{outcome}] terminal frees the gate via _handle", _gate_free(a))
     finally:
-        gui_api.clear_auth = orig_clear
+        gui_settings_api.clear_auth = orig_clear
 
 
 def test_terminal_payload_variants():
@@ -669,49 +670,23 @@ def test_validate_terminal_frees_gate():
         check(f"validate_done (ok={ok}) frees the gate", _gate_free(a))
 
 
-def test_active_check_soft_busy():
-    """B8: a user claim during the quiet background env check gets a clear soft
-    message (never a browser-launch crash), supersedes the check, and works
-    normally once the check is done."""
-    print("active-check exclusion (B8):")
+def test_background_yields():
+    print("user jobs take priority over automatic sign-in checks:")
     a = _api()
-    a._active_check = True
-    a._active_check_supersede.clear()
-    err = a._claim_task_error("export")
-    check("claim during the check -> soft busy message",
-          bool(err) and "background" in err["error"])
-    check("...the check was superseded", a._active_check_supersede.is_set())
-    check("...the task gate was NOT taken", a._coord.task is None)
-    a._active_check = False
-    err = a._claim_task_error("export")
-    check("claim after the check -> gate taken normally", err is None
-          and a._coord.task == "export")
-    a._coord.release()
-
-    # The exclusion is about the browser: a task that never starts one is not
-    # turned away, and it leaves the running check alone.
-    for kind in ("consolidate", "compare", "validate"):
+    for kind, browser in (("export", True), ("batch", True), ("reset", True),
+                          ("consolidate", False), ("compare", False),
+                          ("validate", False), ("consolidate", True)):
         a._active_check = True
         a._active_check_supersede.clear()
-        err = a._claim_task_error(kind)
-        check(f"a {kind} task starts during the check (no browser involved)",
+        err = a._claim_task_error(kind, needs_browser=True if (
+            kind == "consolidate" and browser) else None)
+        check(f"{kind} (browser={browser}) takes the gate on the first click",
               err is None and a._coord.task == kind)
-        check(f"...and the {kind} task did not supersede the check",
-              not a._active_check_supersede.is_set())
+        check("only a browser user interrupts the check",
+              a._active_check_supersede.is_set() == browser)
+        check("another real task still has to wait",
+              a._claim_task_error("compare") is not None)
         a._coord.release()
-    a._active_check = True
-    a._active_check_supersede.clear()
-    err = a._claim_task_error("consolidate", needs_browser=True)
-    check("the website capture (a browser under the consolidate slot) still waits",
-          bool(err) and "background" in err["error"] and a._coord.task is None
-          and a._active_check_supersede.is_set())
-    for kind in ("batch", "reset"):
-        a._active_check_supersede.clear()
-        err = a._claim_task_error(kind)
-        check(f"a {kind} task still waits for the check",
-              bool(err) and "background" in err["error"] and a._coord.task is None)
-    a._active_check = False
-
 
 
 def test_cancel_never_leaks_to_next_queued_job():
@@ -788,7 +763,7 @@ def test_091_run_date_threading():
 def main():
     test_091_run_date_threading()
     test_validate_terminal_frees_gate()
-    test_active_check_soft_busy()
+    test_background_yields()
     test_cancel_never_leaks_to_next_queued_job()
     test_producer_paths()
     test_terminal_payload_variants()

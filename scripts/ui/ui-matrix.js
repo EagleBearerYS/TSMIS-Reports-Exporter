@@ -195,10 +195,18 @@ function syncMatrixFastControls(cbId, rowId, wkId) {
   const cb = $(cbId);
   if (!cb) return;
   const mf = (S.st && S.st.matrix_fast) || { on: false, workers: 0 };
-  cb.checked = !!mf.on;
+  // Keep the preference for the next saved session, while showing what
+  // the current sign-in can actually do.
+  const available = !!S.st?.authed;
+  cb.checked = available && !!mf.on;
+  cb.disabled = !available;
+  const label = cb.closest("label");
+  if (label) label.title = available ? "Use several browsers for re-exports."
+    : "Sign in to save a session for fast mode. Edge uses one browser.";
   const row = $(rowId);
-  if (row) row.classList.toggle("is-off", !mf.on);
+  if (row) row.classList.toggle("is-off", !cb.checked);
   const wk = $(wkId);
+  if (wk) wk.disabled = !cb.checked;
   // Don't stomp the field while the user is mid-edit (focused).
   if (wk && document.activeElement !== wk && mf.workers) wk.value = mf.workers;
 }
@@ -422,6 +430,13 @@ function mxAttemptNote(cmp) {
     : a.status === "partial" ? "last refresh incomplete"
     : "last refresh failed";
   return { warn: "mx-attempt", note: what, why: a.reason || "" };
+}
+
+// Three Days and Three-way show counts only when the saved workbook and
+// its record agree. An older workbook may still open, but needs rebuilding.
+function mxUnverifiedCounts() {
+  return { cls: "mx-stale", unverified: true, main: "Rebuild", sub: "to verify saved results",
+           title: "The app couldn't verify this workbook's saved counts. Rebuild the comparison before using its results." };
 }
 
 function mxCellContent(cmp, tsnMeta) {
@@ -847,6 +862,37 @@ function mxNoRows(grid) {
   grid.appendChild(empty);
 }
 
+// Only the bridge knows which inputs are on disk when a queued job starts.
+// Keep those actions live during another job, but an empty selection cannot
+// queue anything useful. "nothing" can mean missing inputs even on a full
+// grid, so never present that response as a successful check of every cell.
+function mxBuildButtons(snap, prefix, submit, hint) {
+  const columns = snap.envs || snap.sets || snap.days || [];
+  const why = !snap.rows.length ? "Select reports under Matrix options ▸ Reports first."
+    : !columns.length ? (snap.sets ? "Add a set of three days under Matrix options first."
+        : snap.envs ? "Select an environment under Matrix options first."
+        : "Add an export day under Matrix options first.")
+    : prefix === "Baseline" && !(snap.baseline || {}).id ? "Pick a baseline under Matrix options first."
+    : "";
+  const wire = (button, scope) => {
+    if (!button) return;
+    const stale = scope === "stale";
+    button.disabled = !!why;
+    button.title = why || (stale ? "Build missing or outdated comparisons with all inputs available."
+      : "Build every comparison with all inputs available, including current ones.");
+    button.onclick = async () => {
+      const r = await submit(scope);
+      if (r && r.error) showMessage("error", stale ? "Can't rebuild" : "Can't build", r.error);
+      else if (r && r.nothing) {
+        showMessage("info", stale ? "Nothing to rebuild" : "Nothing to build",
+          (stale ? "No outdated or unbuilt comparisons have all their inputs. " : "") + hint);
+      }
+    };
+  };
+  if (prefix) wire($(`btn${prefix}BuildAll`), "all");
+  wire(prefix ? $(`btn${prefix}RebuildAll`) : $("btnMatrixRefreshAll"), "stale");
+}
+
 // Config zone (bottom-right): report + environment show/hide toggles + the global
 // "set all comparisons to…" control.
 function renderMatrixConfig(snap, locked) {
@@ -1005,6 +1051,7 @@ async function renderMatrix() {
   if (mxSnapshotFailed(grid, snap)) return;
   if (!snap || !snap.rows) return;
   const envs = snap.envs, locked = !!(S.st && S.st.task);
+  wireMatrixFooter(snap, locked);
   // No rows (Remove all, or the last report chip) or no columns (only reachable
   // via a hand-edited config — the bridge keeps one environment on): say so
   // instead of drawing a blank grid, and still render the config zone so
@@ -1186,7 +1233,11 @@ async function renderMatrix() {
     });
   });
   applyMatrixEnvFlags();              // overlay env-access warnings on the grid
+  renderMatrixConfig(snap, locked);
+  updateMatrixProgress();
+}
 
+function wireMatrixFooter(snap, locked) {
   const sel = $("matrixBaseline");
   if (sel) {
     sel.textContent = "";
@@ -1215,12 +1266,8 @@ async function renderMatrix() {
       await api.recompute_matrix("stale");
     };
   }
-  const btn = $("btnMatrixRefreshAll");
-  if (btn) btn.onclick = async () => {
-    const r = await api.recompute_matrix("stale");
-    if (r && r.nothing) showMessage("info", "Up to date", "Every comparison is current.");
-    else if (r && r.error) showMessage("error", "Can't rebuild", r.error);
-  };
+  mxBuildButtons(snap, null, (scope) => api.recompute_matrix(scope),
+    "Check the grid for missing exports or files for the selected comparison type.");
   const openFolderBtn = $("btnOpenComparisons");
   if (openFolderBtn) openFolderBtn.onclick = async () => {
     const r = await api.open_comparisons_folder();
@@ -1232,9 +1279,6 @@ async function renderMatrix() {
   if (pauseBtn) pauseBtn.onclick = () => api.pause_or_resume();
   const skipBtn = $("btnMatrixSkip");
   if (skipBtn) skipBtn.onclick = () => api.skip_route();
-
-  renderMatrixConfig(snap, locked);
-  updateMatrixProgress();
 }
 
 // ---- Compare-tab "TSN by day" matrix --------------------------------------
@@ -1318,7 +1362,7 @@ async function renderDayMatrix() {
   grid.textContent = "";
   if (!snap.rows.length) {
     mxNoRows(grid);
-    wireDayMatrixFooter();
+    wireDayMatrixFooter(snap);
     updateDayMatrixProgress();
     return;
   }
@@ -1328,7 +1372,7 @@ async function renderDayMatrix() {
     empty.className = "dm-empty";
     empty.textContent = "Add an export day from Matrix options to compare it against TSN.";
     grid.appendChild(empty);
-    wireDayMatrixFooter();
+    wireDayMatrixFooter(snap);
     updateDayMatrixProgress();
     return;
   }
@@ -1473,7 +1517,7 @@ async function renderDayMatrix() {
     });
   });
 
-  wireDayMatrixFooter();
+  wireDayMatrixFooter(snap);
   updateDayMatrixProgress();
   applyMatrixEnvFlags();              // overlay env-access warnings on the row headers
 }
@@ -1516,8 +1560,7 @@ function dmConsolidatedBadge(date, state) {
 // "Export today →" and today's column button pull EVERY report on the matrix
 // from TSMIS, every route — hours at statewide scale — so they ask first, as the
 // Everything matrix's row and column re-exports do. One report (a row or a cell)
-// starts straight away. With no report on the matrix there is nothing to confirm:
-// the bridge says so.
+// starts straight away. With no report on the matrix, Export today is disabled.
 let _dayExportRows = 0;      // how many reports today's column would export
 async function exportDayColumn() {
   const n = _dayExportRows;
@@ -1537,19 +1580,9 @@ async function exportDayColumn() {
   if (r && r.error) showMessage("error", "Can't export", r.error);
 }
 
-function wireDayMatrixFooter() {
-  const ba = $("btnDayBuildAll");
-  if (ba) ba.onclick = async () => {
-    const r = await api.rebuild_day_matrix("all");
-    if (r && r.nothing) showMessage("info", "Nothing to build", "Add days (and a TSN file) first.");
-    else if (r && r.error) showMessage("error", "Can't build", r.error);
-  };
-  const rb = $("btnDayRebuildAll");
-  if (rb) rb.onclick = async () => {
-    const r = await api.rebuild_day_matrix("stale");
-    if (r && r.nothing) showMessage("info", "Up to date", "Every by-day comparison is current.");
-    else if (r && r.error) showMessage("error", "Can't rebuild", r.error);
-  };
+function wireDayMatrixFooter(snap) {
+  mxBuildButtons(snap, "Day", (scope) => api.rebuild_day_matrix(scope),
+    "Check that the selected reports have both an export and a TSN file.");
   const of = $("btnOpenDayComparisons");
   if (of) of.onclick = async () => {
     const r = await api.open_day_comparisons_folder();
@@ -1592,8 +1625,9 @@ function updateDayMatrixProgress() {
   // uniquely refuse work its equivalents accept.
   if (exportBtn) {
     if (exportBtn.dataset.title === undefined) exportBtn.dataset.title = exportBtn.title;
-    exportBtn.disabled = !_dayExportable;
-    exportBtn.title = _dayExportBlocked || exportBtn.dataset.title;
+    exportBtn.disabled = !_dayExportable || !_dayExportRows;
+    exportBtn.title = _dayExportBlocked || (!_dayExportRows
+      ? "Select reports under Matrix options ▸ Reports first." : exportBtn.dataset.title);
   }
   const cancel = $("btnDayCancel");
   if (cancel) {
@@ -1730,7 +1764,7 @@ async function renderBaselineMatrix() {
   grid.textContent = "";
   if (!snap.rows.length) {
     mxNoRows(grid);
-    wireBaselineMatrixFooter();
+    wireBaselineMatrixFooter(snap);
     updateBaselineMatrixProgress();
     return;
   }
@@ -1741,7 +1775,7 @@ async function renderBaselineMatrix() {
     empty.textContent = "Add an export day from Matrix options, then pick a "
       + "baseline to compare it against.";
     grid.appendChild(empty);
-    wireBaselineMatrixFooter();
+    wireBaselineMatrixFooter(snap);
     updateBaselineMatrixProgress();
     return;
   }
@@ -1871,23 +1905,13 @@ async function renderBaselineMatrix() {
     });
   });
 
-  wireBaselineMatrixFooter();
+  wireBaselineMatrixFooter(snap);
   updateBaselineMatrixProgress();
 }
 
-function wireBaselineMatrixFooter() {
-  const ba = $("btnBaselineBuildAll");
-  if (ba) ba.onclick = async () => {
-    const r = await api.rebuild_baseline_matrix("all");
-    if (r && r.nothing) showMessage("info", "Nothing to build", "Add days and pick a baseline first.");
-    else if (r && r.error) showMessage("error", "Can't build", r.error);
-  };
-  const rb = $("btnBaselineRebuildAll");
-  if (rb) rb.onclick = async () => {
-    const r = await api.rebuild_baseline_matrix("stale");
-    if (r && r.nothing) showMessage("info", "Up to date", "Every vs-baseline comparison is current.");
-    else if (r && r.error) showMessage("error", "Can't rebuild", r.error);
-  };
+function wireBaselineMatrixFooter(snap) {
+  mxBuildButtons(snap, "Baseline", (scope) => api.rebuild_baseline_matrix(scope),
+    "Check that at least one report is present on both the baseline and a different day.");
   const of = $("btnOpenBaselineComparisons");
   if (of) of.onclick = async () => {
     const r = await api.open_baseline_comparisons_folder();
@@ -1906,11 +1930,13 @@ function updateBaselineMatrixProgress() {
   }
   const locked = !!(S.st && S.st.task);
   document.querySelectorAll(
-    "#baselineMatrixSource, #baselineMatrixBaseline, "
+    "#baselineMatrixSource, "
     + "#baselineMatrixReportToggles .mx-toggle")
     .forEach((c) => { c.disabled = locked; });
   // Add-day controls: disable on lock OR when there are no days left to add
   // (the latter is owned by renderBaselineMatrix — don't blindly re-enable).
+  const baseline = $("baselineMatrixBaseline");
+  if (baseline) baseline.disabled = locked || baseline.options.length < 2;
   const addSel = $("baselineMatrixAddDay"), addBtn = $("btnBaselineAddDay");
   const noAvail = !addSel || !addSel.querySelector('option[value]:not([value=""])');
   if (addSel) addSel.disabled = locked || noAvail;
@@ -1998,7 +2024,7 @@ async function renderPveMatrix() {
   grid.textContent = "";
   if (!snap.rows.length) {
     mxNoRows(grid);
-    wirePveMatrixFooter();
+    wirePveMatrixFooter(snap);
     updatePveMatrixProgress();
     return;
   }
@@ -2009,7 +2035,7 @@ async function renderPveMatrix() {
     empty.textContent = "Add an export day from Matrix options to self-check its PDF "
       + "export against its Excel export.";
     grid.appendChild(empty);
-    wirePveMatrixFooter();
+    wirePveMatrixFooter(snap);
     updatePveMatrixProgress();
     return;
   }
@@ -2104,23 +2130,13 @@ async function renderPveMatrix() {
     });
   });
 
-  wirePveMatrixFooter();
+  wirePveMatrixFooter(snap);
   updatePveMatrixProgress();
 }
 
-function wirePveMatrixFooter() {
-  const ba = $("btnPveBuildAll");
-  if (ba) ba.onclick = async () => {
-    const r = await api.rebuild_pve_matrix("all");
-    if (r && r.nothing) showMessage("info", "Nothing to build", "Add days with both editions exported first.");
-    else if (r && r.error) showMessage("error", "Can't build", r.error);
-  };
-  const rb = $("btnPveRebuildAll");
-  if (rb) rb.onclick = async () => {
-    const r = await api.rebuild_pve_matrix("stale");
-    if (r && r.nothing) showMessage("info", "Up to date", "Every PDF-vs-Excel comparison is current.");
-    else if (r && r.error) showMessage("error", "Can't rebuild", r.error);
-  };
+function wirePveMatrixFooter(snap) {
+  mxBuildButtons(snap, "Pve", (scope) => api.rebuild_pve_matrix(scope),
+    "Check that the same day has both the PDF and Excel editions of a report.");
   const of = $("btnOpenPveComparisons");
   if (of) of.onclick = async () => {
     const r = await api.open_pve_comparisons_folder();

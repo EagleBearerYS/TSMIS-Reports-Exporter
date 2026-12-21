@@ -84,28 +84,36 @@
              one-click) live in the popover so the bar stays uncluttered. -->
         <div class="popover-host">
           <button class="status-chip" id="authChip" aria-haspopup="dialog" aria-expanded="false" aria-controls="authPop"
-                  title="Sign-in status — click for the saved-login and Edge one-click details">
+                  title="Sign-in status — click for the saved sign-in and Edge details">
             <span class="dot dot-unknown" id="authDot"></span>
-            <span id="authText">Checking session…</span>
+            <span id="authText">Checking sign-in…</span>
             <svg class="ic chev"><use href="#i-chevron-down"/></svg>
           </button>
-          <div class="popover hidden" id="authPop">
-            <div class="popover-title">Sign-in paths</div>
-            <span class="login-mini" id="loginFile">
-              <span class="dot dot-unknown"></span>Saved login
-            </span>
-            <span class="login-mini" id="loginEdge">
-              <span class="dot dot-unknown"></span>Edge one-click
-            </span>
-            <div class="login-reason hidden" id="edgeReason"></div>
-            <button class="btn btn-subtle btn-small" id="btnRetryEdge"
-                    title="Re-run the silent Edge sign-in — refreshes an expired device session without a full sign-in">
-              <svg class="ic"><use href="#i-refresh"/></svg> Retry Edge sign-in
-            </button>
+          <div class="popover hidden" id="authPop" role="dialog" aria-labelledby="authTitle">
+            <div class="popover-title" id="authTitle">Sign-in for this environment</div>
+            <div class="login-method">
+              <div class="login-line" id="loginFile">
+                <span class="dot dot-unknown"></span>Saved sign-in<strong id="fileState"></strong>
+              </div>
+              <div class="login-detail" id="fileDetail"></div>
+              <button class="btn btn-standard btn-small" id="btnCheckSaved">
+                <svg class="ic"><use href="#i-refresh"/></svg>Check saved sign-in
+              </button>
+            </div>
+            <div class="login-method">
+              <div class="login-line" id="loginEdge">
+                <span class="dot dot-unknown"></span>Microsoft Edge<strong id="edgeState"></strong>
+              </div>
+              <div class="login-detail" id="edgeDetail"></div>
+              <button class="btn btn-standard btn-small" id="btnRetryEdge">
+                <svg class="ic"><use href="#i-refresh"/></svg>Check Edge sign-in
+              </button>
+            </div>
+            <div class="login-detail">You can compare and consolidate existing files without signing in.</div>
           </div>
         </div>
         <button class="btn btn-accent" id="btnLogin">
-          <svg class="ic"><use href="#i-login"/></svg><span id="btnLoginLabel">Log in</span>
+          <svg class="ic"><use href="#i-login"/></svg><span id="btnLoginLabel">Sign in</span>
         </button>
         <button class="btn btn-titlebar hidden" id="btnLoginCancel">Cancel</button>
       </div>
@@ -234,7 +242,7 @@
               <span class="muted">browsers at once</span>
             </div>
           </div>
-          <p class="hint" id="fastHint">Faster, but heavier on your PC; 3–4 recommended. Per-route Skip is off in fast mode.</p>
+          <p class="hint" id="fastHint">Start with 3–4 browsers. Fast mode uses more memory and turns off Skip route.</p>
         </div>
 
         <div class="card-section">
@@ -250,17 +258,17 @@
           <button class="btn btn-accent" id="btnStartExport" data-lock-when-busy>
             <svg class="ic"><use href="#i-play"/></svg>Start export
           </button>
-          <button class="btn btn-subtle" id="btnSkip" disabled>
+          <button class="btn btn-subtle" id="btnSkip" disabled hidden>
             <svg class="ic"><use href="#i-skip"/></svg>Skip route
           </button>
-          <button class="btn btn-subtle" id="btnPause" disabled>
+          <button class="btn btn-subtle" id="btnPause" disabled hidden>
             <svg class="ic"><use href="#i-pause"/></svg><span id="btnPauseLabel">Pause</span>
           </button>
-          <button class="btn btn-subtle" id="btnCancelExport" disabled>
+          <button class="btn btn-subtle" id="btnCancelExport" disabled hidden>
             <svg class="ic"><use href="#i-x"/></svg>Cancel
           </button>
           <span class="spacer"></span>
-          <button class="btn btn-subtle" id="btnSaveReport" disabled>
+          <button class="btn btn-subtle" id="btnSaveReport" disabled hidden>
             <svg class="ic"><use href="#i-save"/></svg>Save run report…
           </button>
         </div>
@@ -289,8 +297,9 @@
               <svg class="ic"><use href="#i-folder-open"/></svg>Change…
             </button>
           </div>
-          <p class="hint">Every refresh overwrites this folder, so it always holds the
-            latest of each report. Files land in &lt;destination&gt;/&lt;source-env&gt;/&lt;report&gt;/.</p>
+          <p class="hint">A successful refresh replaces only that report. Unavailable or
+            incomplete reports keep their previous files. Files land in
+            &lt;destination&gt;/&lt;source-env&gt;/&lt;report&gt;/.</p>
         </div>
         <div class="card-section">
           <div class="section-head">
@@ -343,10 +352,10 @@
           <button class="btn btn-accent" id="btnStartBatch" data-lock-when-busy>
             <svg class="ic"><use href="#i-refresh"/></svg>Refresh everything
           </button>
-          <button class="btn btn-subtle" id="btnPauseBatch" disabled>
+          <button class="btn btn-subtle" id="btnPauseBatch" disabled hidden>
             <svg class="ic"><use href="#i-pause"/></svg><span id="btnPauseBatchLabel">Pause</span>
           </button>
-          <button class="btn btn-subtle" id="btnCancelBatch" disabled>
+          <button class="btn btn-subtle" id="btnCancelBatch" disabled hidden>
             <svg class="ic"><use href="#i-x"/></svg>Cancel
           </button>
           <span class="spacer"></span>
@@ -453,7 +462,7 @@
           <button class="btn btn-accent" id="btnStartCons" data-lock-when-busy>
             <svg class="ic"><use href="#i-layers"/></svg>Start consolidation
           </button>
-          <button class="btn btn-subtle" id="btnCancelCons" disabled>
+          <button class="btn btn-subtle" id="btnCancelCons" disabled hidden>
             <svg class="ic"><use href="#i-x"/></svg>Cancel
           </button>
         </div>
@@ -581,7 +590,7 @@
           <button class="btn btn-accent" id="btnStartCompare" disabled>
             <svg class="ic"><use href="#i-compare"/></svg>Create comparison…
           </button>
-          <button class="btn btn-subtle" id="btnCancelCompare" disabled>
+          <button class="btn btn-subtle" id="btnCancelCompare" disabled hidden>
             <svg class="ic"><use href="#i-x"/></svg>Cancel
           </button>
         </div>
@@ -1130,10 +1139,10 @@
               <svg class="ic"><use href="#i-refresh"/></svg>Revert to previous version…
             </button>
           </div>
-          <p class="hint">The support bundle is a zip of the logs, run reports and settings —
-            everything a maintainer needs and <b>never your login</b>.
-            “Revert” reinstalls the release before this one (your reports, login and
-            settings are kept); it appears only on a writable installed copy.</p>
+          <p class="hint">The support bundle includes logs, run reports, settings and paths.
+            Review it before sharing it with approved support staff.
+            “Revert” reinstalls the previous release and keeps your reports, sign-in and
+            settings. It appears only on a writable installed copy.</p>
         </div>
 
         <div class="card-section">
@@ -1158,13 +1167,13 @@
               <input type="checkbox" id="setEnvCheckSignin">
               <span class="checkbox" aria-hidden="true"><svg class="ic"><use href="#i-check"/></svg></span>
               <span class="option-name">Check automatically after sign-in
-                <span class="muted">— runs in the background once you've logged in</span></span>
+                <span class="muted">— runs in the background once you sign in</span></span>
             </label>
             <label class="option-row" id="rowEnvCheckStart">
               <input type="checkbox" id="setEnvCheckStart">
               <span class="checkbox" aria-hidden="true"><svg class="ic"><use href="#i-check"/></svg></span>
               <span class="option-name">Check automatically after app start
-                <span class="muted">— uses your saved login if there is one (off by default)</span></span>
+                <span class="muted">— checks all six in the background (off by default)</span></span>
             </label>
           </div>
           <div class="actions-row" style="margin-bottom:8px">
@@ -1241,7 +1250,7 @@
               <svg class="ic"><use href="#i-folder-open"/></svg>Output folder
             </button>
             <button class="btn btn-standard" id="btnClearLogin" data-lock-when-busy>
-              <svg class="ic"><use href="#i-login"/></svg>Forget saved login
+              <svg class="ic"><use href="#i-login"/></svg>Forget saved sign-in
             </button>
             <span class="spacer"></span>
             <button class="btn btn-danger" id="btnDeleteReports" data-lock-when-busy>
@@ -1274,6 +1283,14 @@
           <span class="pf-target-text"></span>
         </div>
         <div class="preflight-rows" id="preflightRows"></div>
+        <div class="signin-summary hidden" id="signinSummary">
+          <div class="signin-paths">
+            <span class="login-line"><span class="dot dot-unknown" id="pfFileDot"></span>Saved sign-in <strong id="pfFile"></strong></span>
+            <span class="login-line"><span class="dot dot-unknown" id="pfEdgeDot"></span>Edge <strong id="pfEdge"></strong></span>
+            <button class="btn btn-subtle btn-small" id="btnSigninDetails" aria-controls="authPop">Details</button>
+          </div>
+          <div id="pfSigninHint" class="login-detail" role="status"></div>
+        </div>
       </div>
 
       <div class="card progress-card hidden" id="progressCard">
@@ -1370,7 +1387,7 @@
 
         <div class="mc-group">
           <div class="mc-label">Re-export speed</div>
-          <label class="mc-fast" title="Run matrix re-exports with several browsers at once (faster; needs a saved login)">
+          <label class="mc-fast" title="Run matrix re-exports with several browsers at once (faster; needs a saved sign-in)">
             <input type="checkbox" id="matrixFast">
             <span class="checkbox" aria-hidden="true"><svg class="ic"><use href="#i-check"/></svg></span>
             <svg class="ic"><use href="#i-zap"/></svg>
@@ -1478,7 +1495,7 @@
 
         <div class="mc-group">
           <div class="mc-label">Export speed</div>
-          <label class="mc-fast" title="Run today's export with several browsers at once (faster; needs a saved login). Shares the one fast-mode browser count with the rest of the app.">
+          <label class="mc-fast" title="Run today's export with several browsers at once (faster; needs a saved sign-in). Shares the one fast-mode browser count with the rest of the app.">
             <input type="checkbox" id="dayMatrixFast">
             <span class="checkbox" aria-hidden="true"><svg class="ic"><use href="#i-check"/></svg></span>
             <svg class="ic"><use href="#i-zap"/></svg>

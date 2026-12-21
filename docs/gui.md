@@ -233,15 +233,14 @@ see the browser's own account of a load failure, run the exe with
 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--log-net-log="<file>"` — the default
 capture mode; `Everything` slows the page enough to hide a race like this one.
 
-Also: a consolidation, comparison or validation no longer gets "Checking the
-sign-in status in the background — try again in a few seconds". That exclusion
-protects the Edge sign-in profile, which those tasks never touch
-(`GuiApi._LOCAL_TASKS`); browser tasks, Reset and the website capture still wait.
+**Automatic sign-in checks run in the background.** You can start an export,
+comparison or consolidation during a check. A browser job takes priority if it
+needs the same Edge profile. The app handles that handoff after accepting the
+click. See [Sign-in](auth-and-signin.md).
 
-**Still one task at a time.** The task gate is unchanged: a second action queues
-(matrix jobs) or is refused. Running an export while a comparison builds, or
-several cells at once, needs the gate split into a browser lane and a compute lane
-— designed in [roadmap.md](roadmap.md), not built.
+**One user task runs at a time.** Matrix jobs wait in the queue while another
+job runs. Running an export and a comparison concurrently remains on the
+[roadmap](roadmap.md).
 
 ## UI layering: Python owns state, JS owns presentation
 
@@ -399,6 +398,49 @@ reports*). `build/check_shipped_readmes.py` holds the two text files that ship
 beside the exe to the same standard — every label the quick start quotes must
 still exist in the window.
 
+## Working with missing inputs and unfinished batches
+
+**Everything ▸ Refresh & export.** If the site has disabled a report, the app
+keeps its previous files and continues with the next report in that environment.
+If the run requested both Excel and PDF from the same disabled menu item, both
+editions remain pending. The progress headline shows the environment being
+processed. A completed environment has a check mark only after all its selected
+reports have been saved successfully.
+
+Expand the unfinished batch on **Everything** to see the remaining reports by
+environment, which ones the site disabled, and the saved destination. **Resume
+batch** verifies previously saved reports before it retries unfinished work.
+You can resume after closing the app or after a sign-in failure. **Discard**
+forgets the list and preserves files. Starting a new batch or refreshing one
+report from the library asks before replacing the list. See
+[Export Everything recovery](engine-and-reliability.md#export-everything-recovery).
+
+**Consolidate.** The day picker includes runs with files for the selected
+edition. **Older exports** appears only when that report has files in the
+legacy folder and no dated run available. Empty folders, Excel lock files,
+notes and files of the wrong format do not count. A fresh copy explains which
+report to export first. TSN inputs supplied by the user keep their own folder
+instructions. The worker uses the input and output shown in the preview, and
+approval to replace a workbook applies only to that path.
+
+**Compare.** The file and folder pickers refresh when you return to the tab
+or a job finishes. An automatically selected day can pick up a newly
+consolidated second edition. Choosing a different file with **Browse** keeps
+that choice for the same comparison. Changing the comparison clears old
+selections. Start requires two distinct inputs and at least one output format.
+The cross-environment comparison's suggested SSOR Prod baseline is independent
+of the source selected for exports.
+
+**Matrix options.** The bulk comparison controls explain what to select when
+a matrix lacks reports, columns or a required baseline. On the vs TSN matrix,
+**Export today** needs a selected report. A rebuild that finds no eligible
+cells can mean inputs are missing, so the message explains how to supply them.
+The queue remains available while another job runs.
+
+`build/check_gui_readiness.py` checks the real bridge with a temporary workbook
+and exercises the pickers, batch controls, ArcGIS readiness and all seven grids
+in the offline preview.
+
 ## The FIVE pywebview traps (all hit in the field)
 
 These are the load-bearing constraints. Each one cost a real field failure; do not regress them.
@@ -546,8 +588,9 @@ Job** and the queue runs one at a time. The queue lives in `gui_api`: `self._que
 `_try_start_next_matrix_job` (claims the gate AND `popleft`s **atomically** under the
 lock, then `_dispatch_matrix_job` resolves targets with the lock released — returns
 False ⇒ drop the no-work job + try the next). `_end_task` clears `_current_job` and
-auto-advances; an error that ends a matrix job (`_on_error`, auth or browser) clears
-the pending queue so it can't cascade. **Targets resolve at START, not enqueue**
+auto-advances. If a browser or sign-in failure ends a matrix job, `_on_error`
+drops only queued exports that would hit the same failure. Local comparisons,
+evidence and TSN consolidations can still run. **Targets resolve at job start**
 (`_resolve_compare_cells` / `_resolve_export_steps`), so a job reflects exports done
 before it. Snapshot keys: `matrix_queue`, `matrix_current`, `matrix_fast`. New bridge:
 `refresh_row_export`/`refresh_column_export`, `set_matrix_fast`,
@@ -752,7 +795,7 @@ Layers first (and the default):
   its name with what Reports vs ArcGIS compares against it (*compared with
   Highway Detail · Highway Detail (PDF)*), the build's as-of date and when it was
   built, its rows, and a status — *current* (green) / *built from older layers —
-  refresh it* / *outcome unknown* (warning colour) / *not built yet* / *N layers
+  refresh it* / *refresh to verify the build* / *partial* (warning colour) / *not built yet* / *N layers
   missing* / *last refresh failed …* (the failed or cancelled attempt is kept, in the
   shared attempts overlay under `output/arcgis_reports/_state/`, until a refresh
   lands) / *building…* / *waiting…*. A report whose build hasn't been written is
@@ -763,7 +806,11 @@ Layers first (and the default):
   *(IM tables)*, built from what the site's code reads. Both compare with the same
   Intersection exports on Reports vs ArcGIS, where their rows (both editions) are
   labeled the same way ([comparison-engine.md](comparison-engine.md) §9n).
-  - **Refresh all reports** (confirms first, naming the reports) or a row's
+  - **Refresh all reports** includes only reports with all their required layers.
+    The confirmation names the reports and counts any skipped for missing
+    layers. When none can build, refresh the missing layers on **Layers** first.
+    Partial builds display a warning here and beside their comparisons.
+    Confirming the selection or using a row's
     **Refresh** / **Build** queues ONE `kind:"arcgis_build"` job whose `rows` are the
     reports, built one after another (`ArcgisReportBuildWorker`, in
     `gui_worker_arcgis.py`); progress names the report being built, Cancel stops
@@ -855,6 +902,12 @@ both of which run the SHIPPED worker against the stand-in ArcPy in
 
 ### Matrix cell states, and the one that is deliberately not green
 
+**Three Days and Three-way** show **Rebuild to verify saved results** when
+the app cannot verify the counts for an existing workbook. This can happen
+after updating from a version that saved counts without binding them to the
+workbook. Rebuild the affected cells before using those totals. Missing counts
+cannot establish a zero-difference result.
+
 `ui-matrix.js` renders a cell from `cmp` state. Beyond the familiar built /
 stale / match / failed states, v0.41.0 added **`mx-preview`**: a counts-only
 result showing the difference count in grey with *"counts only — build to
@@ -926,19 +979,31 @@ tab is visible) and on `matrix_refresh`, so the quiet background active-env chec
 EXPORT_REPORTS labels (`reports.matrix_rows()` → `EXPORT_REPORTS[idx][0]`) — exactly the
 `env_access.reports` key. Verified at `/index.html#mock` (seeded `env_access`).
 
-### Export-browser indicator + quiet active-env check (v0.17.0)
+### Sign-in, setup and the export target
 
-The title-bar **Browser dropdown is gone**, replaced by a read-only **indicator**
-(`#exportBrowserInd`, fed by `state.export_browser` = `{normal, fast, dot, cls_label}` from
-`_export_browser_view`) of what will actually export — e.g. "Google Chrome · saved login"
-or "Microsoft Edge · one-click". The only real choice — **Built-in Chromium vs installed
-Chrome** — moved to **Settings ▸ Export browser** (`renderExportBrowser`: radios when both
-exist, else an info line), persisted via `set_export_browser`; Edge is the implicit
-one-click path, not pickable. On app start + env switch the GUI quietly proves one-click
-and refreshes the active env's report flags via the background **active-env check** — full
-detail in [auth-and-signin.md](auth-and-signin.md) §4 / §4a. **Title-bar vs card trap
-applies:** the indicator uses `--titlebar-*` tokens (`.tb-ind`), the Settings radios are
-card controls.
+The title-bar status opens the two sign-in methods for the selected pair.
+The export and Everything summaries also list the saved file and Edge. Details
+explain the last check, file age and next action. **Setup ready** describes
+the local software and output folder. It says nothing about account access.
+See [sign-in status](auth-and-signin.md#9-reading-the-sign-in-status).
+
+`changeSite` serializes changes. `withSavedSite` holds the selectors while
+a click is being dispatched. Saving a pair must succeed before starting the
+browser. If saving fails the header rolls back and the pending click is
+cancelled. `restore_gui_site` runs once. Temporary batch and matrix targets
+never write the preference. A retry checks the original pair and address.
+Main vs development lives in Settings. The six-site preset is one write.
+
+The automatic check focuses on sign-in and report availability. Only the
+manual scan or export waits for form data. **Sign in** opens a browser for
+MFA, **I've signed in** completes capture, and Cancel remains available during
+startup. Fast controls reflect the current session. When a run falls back to
+Edge, one browser remains in the activity strip. A batch preview is routed to
+the live export for its current environment.
+
+On desktop the selected pane and activity log scroll independently. The Export
+action row hides inapplicable controls until the run starts. Report warnings
+have both a text cue and a color. A saved run report is available after export.
 
 ### Drag-to-reorder matrix rows + columns (v0.17.0 Phase 4b)
 
@@ -1016,4 +1081,4 @@ the actual motion in the real WebView2 window.
 - **Live browser status + Preview screenshots** (`request_screenshot` → `common.maybe_screenshot` → `("preview_shot", …)` modal, URL fragment stripped by `page_url_for_display`): [engine-and-reliability.md](engine-and-reliability.md), [auth-and-signin.md](auth-and-signin.md).
 - **Settings tab, env-access scan, Verify env, Delete all reports, Built-in Chromium download:** [engine-and-reliability.md](engine-and-reliability.md), [auth-and-signin.md](auth-and-signin.md), [it-and-security.md](it-and-security.md).
 - **One-click update / revert title-bar pill** (`_on_update_status`, `update_start`/`update_apply`/`revert_to_previous`): full pipeline in [build-and-release.md](build-and-release.md).
-- **The two sign-in title-bar chips** (`_login_states()` → Saved login + Edge one-click): [auth-and-signin.md](auth-and-signin.md).
+- **Saved and Edge sign-in** (`_login_states()`): [auth-and-signin.md](auth-and-signin.md).

@@ -644,7 +644,7 @@ def test_active_env_check_gates():
     started = []
 
     class _FakeWorker:
-        def __init__(self, q, src, env, seq, supersede=None):
+        def __init__(self, q, src, env, seq, supersede=None, **options):
             started.append((src, env, seq))
             self.supersede = supersede
 

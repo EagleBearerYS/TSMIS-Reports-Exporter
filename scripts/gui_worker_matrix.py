@@ -201,6 +201,7 @@ def _run_matrix_export_step(specs, src, env, dest, queue, cancel, skip, pause,
     finally:
         if on_worker:
             on_worker(None)
+            ew._set_preview_count(0)
     # A step counts as "complete" for the matrix only if its export covered
     # everything (no failed/skipped/no-data routes). The F1 swap in _run_specs
     # already kept last-good for a partial/failed refresh; this just lets the
@@ -265,7 +266,7 @@ class MatrixBatchExportWorker(threading.Thread):
         steps = self._grouped_steps()
         total = len(steps)
         done = ok = 0
-        posted = False           # an AuthError already drove the terminal transition
+        failure = None
         try:
             for specs, src, env in steps:
                 if self.cancel.is_set():
@@ -283,11 +284,8 @@ class MatrixBatchExportWorker(threading.Thread):
                 except (AuthError, BrowserNotFoundError) as e:
                     log.warning("matrix export %s-%s stopped: %s: %s",
                                 src, env, type(e).__name__, e)
-                    self.q.put(("error",
-                                ("auth" if isinstance(e, AuthError) else "general",
-                                 str(e))))
-                    posted = True
-                    return                       # stop the batch (terminal via _on_error)
+                    failure = ("auth" if isinstance(e, AuthError) else "general", str(e))
+                    return  # publish only after restoring the selected target
                 except Exception as e:           # noqa: BLE001
                     log.exception("matrix export %s-%s crashed", src, env)
                     self.q.put(("log", f"  {label} / {src}-{env}: "
@@ -298,7 +296,9 @@ class MatrixBatchExportWorker(threading.Thread):
             # Post the terminal event from finally so an UNEXPECTED escape (e.g. a
             # crash outside the per-step handlers) can never leave the single-task
             # gate wedged with the queue stuck — matching the sibling matrix workers.
-            if not posted:
+            if failure:
+                self.q.put(("error", failure))
+            else:
                 self.q.put(("matrix_export_done",
                             {"count": done, "total": total, "ok": ok == total,
                              "cancelled": self.cancel.is_set()}))

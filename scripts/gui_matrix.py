@@ -212,9 +212,12 @@ class GuiMatrixMixin:
 
     def _job_view(self, job):
         """JSON-safe summary of a Job for the snapshot (queue panel + current)."""
+        # Keep the preference on the job. Show the effective speed once
+        # dispatched, including a switch to Edge midway through a batch.
+        fast = self._fast_run if job is self._current_job else self._authed
         return {"id": job["id"], "kind": job["kind"], "scope": job["scope"],
                 "label": job["label"], "status": job.get("status", "queued"),
-                "fast": bool(job.get("fast")), "which": job.get("which", "env")}
+                "fast": bool(job.get("fast") and fast), "which": job.get("which", "env")}
 
     def _matrix_row_label(self, row_key):
         return {r[0]: r[1] for r in matrix_rows()}.get(row_key, row_key)
@@ -603,6 +606,8 @@ class GuiMatrixMixin:
     def _matrix_worker_count(self):
         """Fast-mode browser count for matrix re-exports (the shared fast_workers
         knob, clamped to the engine's 2..MAX range)."""
+        if not self._authed:
+            return 1
         try:
             return max(2, min(int(settings.get("fast_workers")), MAX_WORKERS))
         except (TypeError, ValueError):
@@ -696,14 +701,14 @@ class GuiMatrixMixin:
         self._set_dot("busy", "Exporting…")
         self._emit({"t": "run_started", "mode": "export", "label": "Exporting…",
                     "workers": n_workers})
-        MatrixBatchExportWorker(steps, settings.get_batch_dest(), self._gated_queue(),
+        self._start_browser_worker(MatrixBatchExportWorker(steps, settings.get_batch_dest(), self._gated_queue(),
                                 self.cancel_event, self.skip_event, self.pause_event,
                                 workers=n_workers, dated=True,
                                 # CMP-AUD-091: bind the run date captured at dispatch
                                 # (job["env"], the day column) so the export writes
                                 # that exact folder and the chained compare matches it.
                                 day=job.get("env"),
-                                on_worker=self._set_matrix_export_worker).start()
+                                on_worker=self._set_export_worker))
         return True
 
     def _dispatch_export_job(self, job):
@@ -721,14 +726,14 @@ class GuiMatrixMixin:
         self._set_dot("busy", "Refreshing…")
         self._emit({"t": "run_started", "mode": "export", "label": "Refreshing…",
                     "workers": n_workers})
-        MatrixBatchExportWorker(steps, dest, self._gated_queue(), self.cancel_event,
+        self._start_browser_worker(MatrixBatchExportWorker(steps, dest, self._gated_queue(), self.cancel_event,
                                 self.skip_event, self.pause_event,
                                 workers=n_workers,
-                                on_worker=self._set_matrix_export_worker).start()
+                                on_worker=self._set_export_worker))
         return True
 
-    def _set_matrix_export_worker(self, worker):
-        """Track the matrix re-export's live ExportWorker (or None when a step
+    def _set_export_worker(self, worker):
+        """Track the batch or matrix job's live ExportWorker (or None when a step
         ends) so request_preview can reach it, like a normal export."""
         with self._lock:
             self._export_worker = worker
@@ -2330,8 +2335,6 @@ class GuiMatrixMixin:
             self._emit_log(f"Re-export finished — {done} of {total} done "
                            "(some did not complete; see the log).")
         with self._lock:
-            if not self._authed:
-                self._device_ok = True   # the run signed itself in (device mode)
             cur = self._current_job      # capture before _end_task clears it
         # By-day export -> auto-chain the consolidate+compare for the SAME scope, so
         # a new column "fills itself" (export -> consolidate -> compare vs TSN) in

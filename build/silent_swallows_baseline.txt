@@ -50,13 +50,9 @@ exporter.py:_retry_failed_routes:1
 exporter.py:_verify_saved_file:1
 exporter_parallel.py:worker:1
 gui_api.py:_fatal_box:1
-gui_api.py:_login_states:1
-gui_api.py:_maybe_active_env_check:1
 gui_api.py:_pick_report:1
-gui_api.py:_refresh_auth:1
 gui_api.py:_sender:1
 gui_api.py:run:1
-gui_compare_api.py:start_compare_env:1
 gui_endpoint.py:wrapper:1
 gui_main.py:_arg_value:1
 gui_main.py:_message_box:1
@@ -64,7 +60,6 @@ gui_main.py:_unblock_dotnet_assemblies:1
 gui_main.py:_unblock_dotnet_assemblies:2
 gui_main.py:emit:1
 gui_main.py:emit:2
-gui_main.py:main:1
 gui_matrix.py:pick_matrix_tsn_file:1
 gui_worker_env.py:_any_logged_in:1
 gui_worker_env.py:_run_login_in_browser:1

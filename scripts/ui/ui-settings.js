@@ -414,7 +414,7 @@ async function deleteAllReports() {
   };
   render();
   const keep = document.createElement("p");
-  keep.textContent = "Logs, your saved login and these settings are always kept.";
+  keep.textContent = "Logs, your saved sign-in and these settings are always kept.";
   const inputRow = document.createElement("label");
   inputRow.style.cssText = "display:flex; align-items:center; gap:8px; margin-top:8px; cursor:pointer;";
   const inputCb = document.createElement("input");
@@ -450,7 +450,8 @@ async function deleteAllReports() {
 }
 
 async function verifyEnvironment() {
-  const res = await api.verify_environment();
+  const res = await withSavedSite(() => api.verify_environment());
+  if (!res) return;
   if (res && res.error) { showMessage("info", "Can't check right now", res.error); return; }
   const src = $("selSource").selectedOptions[0]?.textContent || "";
   const env = $("selEnv").selectedOptions[0]?.textContent || "";

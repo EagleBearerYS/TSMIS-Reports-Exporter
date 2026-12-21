@@ -14,6 +14,8 @@ Locks:
   * a WRONG-version stamp reads stale; the matching version reads current;
   * ensure_current rebuilds a stale library through the real build path
     (stamping it), then no-ops once current;
+  * a copied library keeps complete producer claims through an actual private
+    comparison capture only when both the original and copied files are fresh;
   * a stale consolidated workbook with deleted, unreadable, or ambiguous raw
     returns a typed ERROR and is never compared;
   * the registered not-built/no-raw state retains its existing None/UX contract;
@@ -23,12 +25,15 @@ Locks:
 Run with the build venv:
     build\\.venv\\Scripts\\python.exe build\\check_tsn_freshness.py
 """
+import json
 import os
+import shutil
 import sys
 import tempfile
 import time
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
@@ -37,6 +42,7 @@ import day_matrix
 import matrix
 import matrix_build
 import outcome
+import paths
 import tsn_library
 from events import ConsolidateResult, Events
 from openpyxl import Workbook
@@ -61,7 +67,123 @@ def _wb(path):
     wb.save(path)
 
 
+def _copied_library(tmp):
+    """Copy a synthetic library between two data roots. No consumer may rewrite it."""
+    original, copy = tmp / "first", tmp / "second"
+    claims = {"report_date": "2025-09-15"}
+    version = tsn_library.get(REPORT).normalization_version
+    with patch.object(paths, "TSN_LIBRARY_ROOT", original):
+        raw = tsn_library.raw_dir(REPORT) / "sample.xlsx"
+        cons = tsn_library.consolidated_path(REPORT)
+        _wb(raw)
+        _wb(cons)
+        built = cons.stat().st_mtime
+        os.utime(raw, (built - 100, built - 100))
+        manifest = tsn_library._raw_manifest(REPORT)
+        identity = tsn_library.normalized_workbook_identity(cons)
+        token = tsn_library.canonical_normalized_identity_token(REPORT, manifest, identity)
+        extra = {"tsn_normalization_version": version, "tsn_raw_manifest": manifest,
+                 "tsn_normalized_workbook_identity": identity,
+                 "tsn_artifact_identity_token": token, "tsn_source_claims": claims}
+        assert consolidation_meta.write_outcome(cons, ConsolidateResult(status="ok"),
+                                                extra=extra)
+        assert tsn_library.status(REPORT)["current"]
+    shutil.copytree(original, copy)
+    with patch.object(paths, "TSN_LIBRARY_ROOT", copy), patch.object(tempfile, "tempdir", str(tmp)):
+        raw = tsn_library.raw_dir(REPORT) / raw.name
+        cons = tsn_library.consolidated_path(REPORT)
+        meta = consolidation_meta.meta_path(cons)
+        before = meta.read_bytes()
+        payload = json.loads(before)
+        moved = built + 60
+        os.utime(cons, (moved, moved))
+        copied_stamp = cons.stat().st_mtime_ns
+        source = tsn_library.resolve(REPORT)
+        check("an identical copy keeps its content token and complete outcome",
+              source["identity_token"] == token and source["completion"] == outcome.COMPLETE)
+        _, still_current = matrix_build.tsn_identity_check_for(REPORT, source)
+        with patch.object(tsn_library, "build_consolidated") as rebuild:
+            check("the copy is reused without an auto-rebuild",
+                  tsn_library.ensure_current(REPORT, source=source) is None
+                  and not rebuild.called)
+        with matrix_build.captured_tsn_workbook(cons, identity) as captured:
+            origin = consolidation_meta.read_extra(captured, matrix_build.TSN_CAPTURE_ORIGIN_KEY)
+            check("the private capture retains the original claims and provenance",
+                  consolidation_meta.read_completion(captured) == outcome.COMPLETE
+                  and all(consolidation_meta.read_extra(captured, k) == v
+                          for k, v in extra.items())
+                  and origin["identity"] == identity
+                  and Path(origin["selection"]) == cons.resolve())
+        check("no stamp or source data was rewritten",
+              meta.read_bytes() == before and cons.stat().st_mtime_ns == copied_stamp
+              and tsn_library.normalized_workbook_identity(cons) == identity)
+
+        def rejected(label):
+            state = tsn_library.status(REPORT)
+            check(label, not state["current"] and state["identity_token"] is None
+                  and not still_current()
+                  and consolidation_meta.read_completion(cons) != outcome.COMPLETE)
+
+        for path, label in ((raw, "raw"), (cons, "normalized")):
+            data = path.read_bytes()
+            stamp = path.stat().st_mtime_ns
+            path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+            os.utime(path, ns=(stamp, stamp))
+            rejected(f"a same-size {label} edit with the same timestamp is rejected")
+            path.write_bytes(data)
+            os.utime(path, ns=(stamp, stamp))
+        os.utime(raw, (built + 5, built + 5))
+        rejected("the copy cannot hide raw newer than the original build")
+        os.utime(raw, (built - 100, built - 100))
+        os.utime(cons, (built - 10, built - 10))
+        check("a copy timestamp rounded down but still fresh is reusable", still_current())
+        os.utime(cons, (built - 200, built - 200))
+        rejected("the copy itself must also be at least as new as the raw")
+        os.utime(cons, (moved, moved))
+        for key, value in (("tsn_normalization_version", version - 1),
+                           ("tsn_artifact_identity_token", "wrong"),
+                           ("tsn_raw_manifest", None),
+                           ("tsn_normalized_workbook_identity", None),
+                           ("built_at_mtime", True), ("completion", "partial"),
+                           ("skipped_inputs", 1), ("untrusted", True)):
+            meta.write_text(json.dumps({**payload, key: value}), encoding="utf-8")
+            rejected(f"copy: invalid {key} is rejected")
+        meta.write_bytes(before)
+        sentinel = meta.with_name(meta.name + ".tmp")
+        sentinel.write_bytes(before)
+        rejected("an unfinished publication cannot certify a copied library")
+        sentinel.unlink()
+        foreign = tmp / "foreign" / cons.name
+        foreign.parent.mkdir()
+        shutil.copy2(cons, foreign)
+        foreign_meta = consolidation_meta.meta_path(foreign)
+        foreign_meta.parent.mkdir(exist_ok=True)
+        shutil.copy2(meta, foreign_meta)
+        check("the mtime exception never applies outside the canonical library",
+              consolidation_meta.read_outcome(foreign) is None
+              and tsn_library.ensure_current(REPORT, source={
+                  "kind": "consolidated", "path": str(foreign)}).status == "error")
+        selection = tsn_library.create_explicit_selection(foreign)
+        os.utime(foreign, (moved + 10, moved + 10))
+        check("a changed explicit pick still needs to be picked again",
+              tsn_library.resolve(REPORT, selected_file=selection)["kind"] == "missing_explicit")
+        check("the restored canonical copy is current again", still_current())
+
+        # A deterministic rebuild can produce the same bytes. An old sidecar
+        # must not stand in for the new publication if its write was lost.
+        result = ConsolidateResult(status="ok", output_path=str(cons))
+        result.tsn_raw_manifest = manifest
+        builder = types.SimpleNamespace(build_into=lambda *_a, **_kw: result)
+        with patch.object(tsn_library.importlib, "import_module", return_value=builder), \
+                patch.object(consolidation_meta, "write_outcome", return_value=True):
+            rebuilt = tsn_library.build_consolidated(REPORT, force=True)
+        check("a fresh build must still verify its own exact publication",
+              rebuilt.status == "error" and not rebuilt.sidecar_published)
+
+
 def main():
+    with tempfile.TemporaryDirectory(prefix="tsmis_tsncopy_") as folder:
+        _copied_library(Path(folder))
     tmp = Path(tempfile.mkdtemp(prefix="tsmis_tsnfresh_"))
     rawd = tmp / "raw"
     cons = tmp / "consolidated" / "tsn_ramp_detail_normalized.xlsx"

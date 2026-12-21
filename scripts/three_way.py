@@ -203,27 +203,40 @@ class ThreeWayCounts:
     def from_dict(cls, data):
         """The published counts, or None when the record is not this version's
         complete shape (a reader then treats the cell as needing a rebuild)."""
-        if not isinstance(data, dict) or data.get("version") != COUNTS_VERSION:
+        if (not isinstance(data, dict) or not _is_count(data.get("version"))
+                or data["version"] != COUNTS_VERSION):
             return None
         recs, cells = data.get("records"), data.get("cells")
-        two = data.get("two_side")
-        if not all(isinstance(d, dict) for d in (recs, cells, two)):
+        two, cols = data.get("two_side"), data.get("columns")
+        if not all(isinstance(d, dict) for d in (recs, cells, two, cols)):
             return None
         if (set(recs) != set(PRESENCE) or set(cells) != set(CLASSES)
                 or set(two) != set(_TWO_SIDE)):
             return None
         if not all(_is_count(v) for d in (recs, cells, two) for v in d.values()):
             return None
-        completion = data.get("completion")
-        if completion not in outcome.COMPLETIONS:
+        counted = data.get("counted_columns")
+        quality, completion = data.get("pairing_quality"), data.get("completion")
+        if (not _is_count(counted) or counted != len(cols)
+                or quality not in ("exact", "capped")
+                or completion not in (outcome.COMPLETE, outcome.PARTIAL)
+                or (quality == "capped" and completion != outcome.PARTIAL)):
             return None
-        cols = data.get("columns") if isinstance(data.get("columns"), dict) else {}
+        # Each record present on all three sides has one class per counted
+        # column. A truncated breakdown must never become fewer differences.
+        for name, by_class in cols.items():
+            if (not isinstance(name, str) or not isinstance(by_class, dict)
+                    or set(by_class) != set(CLASSES)
+                    or not all(_is_count(n) for n in by_class.values())
+                    or sum(by_class.values()) != recs["all"]):
+                return None
+        if (any(sum(v[k] for v in cols.values()) != cells[k] for k in CLASSES)
+                or any(n > recs[p] * counted for p, n in two.items())):
+            return None
         return cls(records=dict(recs), cells=dict(cells),
-                   columns={c: dict(v) for c, v in cols.items() if isinstance(v, dict)},
-                   two_side=dict(two),
-                   counted_columns=int(data.get("counted_columns") or 0),
-                   pairing_quality=str(data.get("pairing_quality") or "exact"),
-                   completion=completion)
+                   columns={c: dict(v) for c, v in cols.items()},
+                   two_side=dict(two), counted_columns=counted,
+                   pairing_quality=quality, completion=completion)
 
     def headline(self):
         """One line for the log and the result summary."""
@@ -791,13 +804,11 @@ def write_workbook(schema, rows, trim, records, states, counts, out_path, meta,
 # --------------------------------------------------------------------------- #
 # the entry point
 # --------------------------------------------------------------------------- #
-def read_counts(path):
+def read_counts(path, *, generation=None):
     """The published counts of a three-way workbook, or None when its outcome
     sidecar is missing, untrusted or no longer describes the file."""
-    record = consolidation_meta.read_outcome(path)
-    if record is None or not record.trusted or not record.current:
-        return None
-    return ThreeWayCounts.from_dict(consolidation_meta.read_extra(path, SIDECAR_KEY))
+    return consolidation_meta.read_bound_counts(path, SIDECAR_KEY, ThreeWayCounts,
+                                                generation)
 
 
 def run(schema, rows_m, rows_n, rows_a, out_path, *, meta=None, events=None,
@@ -834,16 +845,13 @@ def run(schema, rows_m, rows_n, rows_a, out_path, *, meta=None, events=None,
         output_path=str(out_path),
         summary_lines=[f"{schema.report_name} — TSMIS vs TSN vs ArcGIS: "
                        + counts.headline()],
-        completion=counts.completion,
-        producer_extra={SIDECAR_KEY: counts.to_dict()})
-    if not consolidation_meta.write_outcome(
-            out_path, result, extra=result.producer_extra,
-            commit_guard=commit_guard):
+        completion=counts.completion)
+    if not consolidation_meta.publish_bound_counts(
+            out_path, result, SIDECAR_KEY, counts, commit_guard=commit_guard):
         return ConsolidateResult(
             status="error",
             message="The three-way workbook was written but its counts could not "
                     "be published beside it — rebuild the comparison.")
-    result.sidecar_published = True
     return result
 
 

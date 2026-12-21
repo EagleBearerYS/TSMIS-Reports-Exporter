@@ -112,7 +112,7 @@ def _engine_patches(module, gen_log):
     ps = [
         patch(module, "sync_playwright", lambda: _FakePW()),
         patch(module, "new_authed_browser",
-              lambda _p, parallel=False: (_FakeBrowser(), None, _FakePage())),
+              lambda _p, parallel=False, **_kw: (_FakeBrowser(), None, _FakePage())),
         patch(module, "navigate_with_auth", lambda *_a, **_k: None),
         patch(module, "require_signed_in", lambda *_a, **_k: None),
         patch(module, "has_valid_auth", lambda: True),

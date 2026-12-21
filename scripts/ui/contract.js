@@ -23,6 +23,6 @@ window.CONTRACT = {
                    "matrix_export_done", "reset_done", "validate_done"],
   // Per-environment access verdicts (contract.EnvAccess), in the backend's
   // declared order.
-  env_access: ["ok", "unverified", "reports_off", "no_reports", "denied",
+  env_access: ["ok", "listed", "unverified", "reports_off", "no_reports", "denied",
                "no_signin", "wrong_site", "unreachable", "error"],
 };

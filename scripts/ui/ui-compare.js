@@ -149,6 +149,11 @@ async function renderCompareDays() {
   if (!row || !sel) return;
   const seq = ++compareDaysSeq;
   const key = compareChoice();
+  // A previous recipe's options must disappear even while this lookup is
+  // pending. The day-row's display:flex overrides the browser's [hidden].
+  row.classList.add("hidden");
+  S.compareDaysLoading = true;
+  syncCompareButton();
   let res = null;
   try {
     res = await api.get_compare_days(key);
@@ -156,12 +161,21 @@ async function renderCompareDays() {
     /* leave the row hidden — Browse still works */
   }
   if (seq !== compareDaysSeq || key !== compareChoice()) return;   // superseded
+  S.compareDaysLoading = false;
+  // Follow an automatic day pick across a refresh (such as a freshly
+  // consolidated second edition), but never take over a manual Browse pair.
+  const previous = compareDayOptions.find((o) => o.day === sel.value
+    && o.file_a === CMP.tsmis && (o.file_b || null) === CMP.tsn);
   const days = (res && res.supported && Array.isArray(res.days)) ? res.days : [];
   compareDayOptions = days;
   row.hidden = !days.length;
-  if (!days.length) return;
-
+  row.classList.toggle("hidden", row.hidden);
   sel.textContent = "";
+  if (!days.length) {
+    if (previous) CMP.tsmis = CMP.tsn = null;
+    renderCompareFiles();
+    return;
+  }
   days.forEach((o) => {
     const opt = document.createElement("option");
     opt.value = o.day;
@@ -174,12 +188,22 @@ async function renderCompareDays() {
 
   // Default to the newest day and APPLY it, so the common case needs no clicks.
   // Only when nothing is picked yet — never stomp a selection already made.
-  if (!CMP.tsmis && !CMP.tsn) {
+  if (previous) {
+    // If the selected day disappeared, don't silently substitute another day.
+    const same = days.find((o) => o.day === previous.day);
+    sel.value = same ? same.day : CMP_BROWSE_OPT;
+    if (same) applyCompareDay(same.day);
+    else {
+      CMP.tsmis = CMP.tsn = null;
+      renderCompareFiles();
+    }
+  } else if (!CMP.tsmis && !CMP.tsn) {
     sel.value = days[0].day;
     applyCompareDay(days[0].day);
   } else {
-    const match = days.find((o) => o.file_a === CMP.tsmis);
+    const match = days.find((o) => o.file_a === CMP.tsmis && (o.file_b || null) === CMP.tsn);
     sel.value = match ? match.day : CMP_BROWSE_OPT;
+    syncCompareButton();
   }
   sel.onchange = () => {
     if (sel.value === CMP_BROWSE_OPT) return;   // the user will Browse; keep paths
@@ -320,20 +344,21 @@ function syncCompareButton() {
   const anyOut = $("cmpWantValues").checked || $("cmpWantFormulas").checked;
   // CMP-AUD-072: while a folder discovery is unresolved the run-folder options
   // aren't trustworthy yet, so a folder comparison is NOT ready (Start disabled).
-  const loading = compareKind() === "folders" && compareDirsLoading;
-  const ready = compareKind() === "folders"
+  const folders = compareKind() === "folders";
+  const loading = folders ? compareDirsLoading : S.compareDaysLoading;
+  const ready = folders
     ? (!loading && $("cmpDirA").value && $("cmpDirB").value
        && $("cmpDirA").value !== $("cmpDirB").value)
-    : (CMP.tsmis && CMP.tsn);
+    : (!loading && CMP.tsmis && CMP.tsn && CMP.tsmis !== CMP.tsn);
   $("btnStartCompare").disabled = locked || !ready || !anyOut;
   // A disabled primary button always says WHY (hover) — never a mystery grey.
   $("btnStartCompare").title = locked
     ? "Another task is running — it finishes (or you cancel it) first."
     : !anyOut ? "Tick at least one output format above first."
-    : loading ? "Finding the run folders for this report…"
-    : !ready ? (compareKind() === "folders"
+    : loading ? "Finding inputs for this report…"
+    : !ready ? (folders
         ? "Pick two different run folders above first."
-        : "Pick both input files above first.")
+        : "Pick two different input files above first.")
     : "";
   $("cmpOutHint").textContent = anyOut
     ? "Pick one or both. With both, the values copy is saved next to the other as “… (values).xlsx”."
@@ -345,24 +370,31 @@ async function pickCompareFile(side) {
   // CMP-AUD-073: pass the selected recipe key so the native dialog offers the
   // extensions this recipe/side actually accepts (a raw TSN PDF for the two
   // Summary-vs-TSN recipes' TSN side; Excel elsewhere).
-  const res = await api.pick_compare_file(side.toUpperCase(), compareChoice());
+  const key = compareChoice();
+  const res = await api.pick_compare_file(side.toUpperCase(), key);
+  if (key !== compareChoice()) return;
+  if (res && res.error) { showMessage("error", "Can't choose a file", res.error); return; }
   if (res && res.path) {
     CMP[side] = res.path;
-    // A hand-picked file is no longer "the day's file" — say so rather than
-    // leaving the dropdown pointing at a day it isn't driving any more.
+    // Several export days can share the same TSN workbook. Match the
+    // complete pair so a manual change cannot leave the wrong day visible.
     const sel = $("cmpDay");
-    if (sel && !compareDayOptions.some((o) => o.file_a === CMP.tsmis && o.file_b === CMP.tsn)) {
-      sel.value = CMP_BROWSE_OPT;
-    }
+    const hit = compareDayOptions.find((o) =>
+      o.file_a === CMP.tsmis && (o.file_b || null) === CMP.tsn);
+    if (sel) sel.value = hit ? hit.day : CMP_BROWSE_OPT;
     renderCompareFiles();
   }
 }
 
 async function pickCompareFolder(side) {
+  const key = compareChoice();
   const res = await api.pick_compare_folder(side.toUpperCase());
+  if (key !== compareChoice()) return;
+  if (res && res.error) { showMessage("error", "Can't choose a folder", res.error); return; }
   if (res && res.path) {
     CMP_DIRS[side] = res.path;
     await renderCompareDirs();
+    if (key !== compareChoice() || CMP_DIRS[side] !== res.path) return;
     // Browsing IS an explicit selection (once) — later dropdown picks stick.
     $(side === "a" ? "cmpDirA" : "cmpDirB").value = res.path;
     syncCompareButton();

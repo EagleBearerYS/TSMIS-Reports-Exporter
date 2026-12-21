@@ -20,10 +20,22 @@ class AuthError(Exception):
     """
 
 
+class SavedSignInError(AuthError):
+    """Saved login rejected during the initial check, before any route ran."""
+
+
 class PreflightError(Exception):
     """Raised when the TSMIS page doesn't look as expected before a run (likely
     a site change). Its message is user-safe and UI-neutral, so callers can show
     it as-is."""
+
+
+class AccessDeniedError(PreflightError):
+    """The site explicitly refused access to the selected environment."""
+
+
+class WrongSiteError(PreflightError):
+    """The live source or environment differs from the selected target."""
 
 
 class SiteUnreachableError(PreflightError):

@@ -101,11 +101,11 @@ function makeMockApi() {
     authed: false, device_ok: false,
     logins: { file: { valid: false, age_h: null },
               device: { ok: false, primed: true,
-                        reason: "Edge couldn't sign in silently — the saved device session likely expired or Microsoft is prompting for interactive sign-in. Try “Retry Edge sign-in”." } },
+                        reason: "Edge couldn't sign in silently — the saved device session likely expired or Microsoft is prompting for interactive sign-in. Try “Check Edge sign-in”." } },
     export_browser: { normal: "sign in to export", fast: "Google Chrome ×3",
                       dot: "warn", cls_label: "Google Chrome" },
-    auth_dot: "bad", auth_text: "No saved login — click Log in",
-    login_phase: null, login_label: "Log in",
+    auth_dot: "bad", auth_text: "No saved sign-in",
+    login_phase: null, login_label: "Sign in",
     checks: {
       browser_msedge: { status: "busy", text: "Microsoft Edge: checking…" },
       browser_chrome: { status: "busy", text: "Google Chrome: checking…" },
@@ -313,7 +313,7 @@ function makeMockApi() {
       tsn_library: mockTsnLibraryRows(), tsn_library_root: MOCK_TSN_ROOT,
       arcgis_layers: { ...MOCK_ARCGIS },
       meta: {
-        version: "0.26.2 (preview)", build: "portable app",
+        version: "0.58.3 (preview)", build: "portable app",
         variant: "system browser", update_support: "ok",
         data_root: "C:\\Tools\\TSMIS Exporter",
         output_root: "C:\\Tools\\TSMIS Exporter\\output",
@@ -1507,7 +1507,7 @@ function makeMockApi() {
       // P9: mirror the backend's bridge-enum surface (gui_api.get_initial_state ->
       // contract.initial_state_enums) so the preview's init payload matches production.
       contract: window.CONTRACT,
-      app_name: "TSMIS Exporter", version: "0.26.2 (preview)",
+      app_name: "TSMIS Exporter", version: "0.58.3 (preview)",
       output_root: "C:\\Tools\\TSMIS Exporter\\output",
       log_dir: "C:\\Tools\\TSMIS Exporter\\data\\logs",
       // Mirror the real gate: Intersection is enabled (dev site); the reserved Highway
@@ -2414,10 +2414,22 @@ function makeMockApi() {
         pushState();
       }, 700);
     },
+    check_saved_signin: async () => {
+      st.logins.checking = "file";
+      pushState();
+      setTimeout(() => {
+        st.logins.checking = null;
+        if (st.authed) st.logins.file.result = "ok";
+        pushState();
+      }, 800);
+      return { ok: true };
+    },
     retry_edge_signin: async () => {
+      st.logins.checking = "device";
+      pushState();
       push({ t: "log", text: "Retrying Edge sign-in…" });
       setTimeout(() => {
-        // Simulate a successful silent refresh: chip goes green, reason clears.
+        st.logins.checking = null; st.device_ok = true;
         st.logins = { ...st.logins, device: { ok: true, primed: true, reason: null } };
         pushState();
         push({ t: "log", text: "Background sign-in check finished." });
@@ -2433,7 +2445,7 @@ function makeMockApi() {
         st.login_phase = "open";
         st.auth_text = "Waiting — finish sign-in in the browser";
         pushState();
-        push({ t: "log", text: "Browser opened. Complete sign-in (SSO + MFA), then click ‘I've finished logging in’." });
+        push({ t: "log", text: "Browser opened. Complete sign-in (SSO + MFA), then click ‘I've signed in’." });
       }, 900);
     },
     finish_login: async () => {
@@ -2441,9 +2453,9 @@ function makeMockApi() {
       pushState();
       setTimeout(() => {
         st.task = null; st.login_phase = null;
-        st.authed = true; st.login_label = "Re-login";
+        st.authed = true; st.login_label = "Sign in again";
         st.auth_dot = "ok"; st.auth_text = "Session ready";
-        st.logins.file = { valid: true, age_h: 0.1 };
+        st.logins.file = { valid: true, status: "saved", result: "ok", age_h: 0.1 };
         pushState();
         push({ t: "log", text: "Session saved." });
       }, 1100);

@@ -71,6 +71,7 @@ class Msg:
     WORKER_STATUS = "worker_status"
     PREVIEW_SHOT = "preview_shot"
     ENV_ACCESS = "env_access"
+    SIGNIN_STATUS = "signin_status"
     ACTIVE_ENV_DONE = "active_env_done"
     EXPORT_PARTIAL = "export_partial"
     LOGIN_OPEN = "login_open"
@@ -111,6 +112,7 @@ class ErrorKind:
 class EnvAccess:
     """Per-environment access verdicts (the env-scan / active-env check)."""
     OK = "ok"
+    LISTED = "listed"
     UNVERIFIED = "unverified"
     REPORTS_OFF = "reports_off"
     NO_REPORTS = "no_reports"
@@ -128,7 +130,7 @@ def initial_state_enums():
     return {
         "tasks": sorted(TASKS),
         "terminal_kinds": sorted(TERMINAL),
-        "env_access": [EnvAccess.OK, EnvAccess.UNVERIFIED, EnvAccess.REPORTS_OFF,
+        "env_access": [EnvAccess.OK, EnvAccess.LISTED, EnvAccess.UNVERIFIED, EnvAccess.REPORTS_OFF,
                        EnvAccess.NO_REPORTS, EnvAccess.DENIED, EnvAccess.NO_SIGNIN,
                        EnvAccess.WRONG_SITE, EnvAccess.UNREACHABLE, EnvAccess.ERROR],
     }

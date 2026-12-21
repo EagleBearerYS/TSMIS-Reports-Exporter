@@ -83,6 +83,15 @@ that rewrote the design.
 
 ---
 
+## Distribution update · 2026-12-21
+
+By v0.58.2, both export formats covered eleven reports and the comparison
+tools had expanded to include Clean Road, Three Days and Three-way results.
+[v0.58.3](../CHANGELOG.md) separates background sign-in checks from foreground
+jobs, remembers the export selection, and checks the files behind resumable
+batches and saved counts. [Comparison coverage](comparison-coverage.md) records
+the current scope. The detailed timeline below covers the earlier releases.
+
 ## Chapter 1 — The console era (May 20)
 
 It didn't begin as an app. The first commit — `944a487 Initial commit` — was

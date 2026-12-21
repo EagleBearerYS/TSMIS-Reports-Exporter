@@ -51,6 +51,14 @@ _data_source = _env_choice("TSMIS_SRC", DATA_SOURCES, "ssor")
 _environment = _env_choice("TSMIS_ENV", ENVIRONMENTS, "prod")
 
 
+def restore_gui_site():
+    """Apply the last header selection once, respecting explicit launch overrides."""
+    import settings
+    src, env = settings.get_site_selection()
+    set_site(_env_choice("TSMIS_SRC", DATA_SOURCES, src if src in DATA_SOURCES else "ssor"),
+             _env_choice("TSMIS_ENV", ENVIRONMENTS, env if env in ENVIRONMENTS else "prod"))
+
+
 def set_site(source=None, environment=None):
     """Record which data source / environment the next navigation should use.
     Invalid values are ignored (the current choice is kept)."""

@@ -20,6 +20,7 @@ from typing import Callable
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+from errors import SavedSignInError
 from common import (
     ERROR_JS,
     RETRY_COUNT,
@@ -761,7 +762,10 @@ def _recover(page, spec, should_cancel=None):
     ~1s instead of waiting out the whole sign-in budget.
     """
     navigate_with_auth(page, should_cancel=should_cancel)
+    if should_cancel and should_cancel():
+        raise RunCancelled()
     require_signed_in(page, "Session expired partway through the batch.")
+    require_site_params(page)
     select_report(page, spec.label, spec.data_value)
 
 
@@ -774,6 +778,9 @@ def _recover_or_stop(page, spec, events):
         return True
     except AuthError:
         raise
+    except RunCancelled:
+        log.info("export cancelled during recovery")
+        return False
     except Exception as e:
         events.on_log(f"Recovery failed: {e}")
         log.exception("recovery failed")
@@ -1108,6 +1115,20 @@ def _wait_while_paused(events):
         time.sleep(_PAUSE_POLL_S)
 
 
+def _confirm_initial_signin(page, device, events):
+    """Before any route runs it is safe to retry a rejected saved sign-in.
+    Never retry a wrong target, access denial, or mid-run error this way."""
+    try:
+        require_signed_in(page, "Sign-in did not finish. Please sign in again.")
+    except AuthError as exc:
+        if device:
+            raise
+        raise SavedSignInError(str(exc)) from exc
+    require_site_params(page)
+    if getattr(events, "on_signin", None):
+        events.on_signin("device" if device else "file")
+
+
 def run_export(spec, events=None, *, routes=ROUTES, timeout_ms=None, retry_timeout_ms=None,
                out_dir=None):
     """Export `spec` for every route. Console-free; returns a RunResult.
@@ -1164,28 +1185,25 @@ def run_export(spec, events=None, *, routes=ROUTES, timeout_ms=None, retry_timeo
 
     events.on_status(events.worker_no, "Starting browser…")
     with sync_playwright() as p:
-        browser, _ctx, page = new_authed_browser(p)
+        try:
+            browser, _ctx, page = new_authed_browser(p, should_cancel=events.is_cancelled)
+        except AuthError:
+            if events.is_cancelled():
+                events.on_log("Cancelled during sign-in.")
+                return result
+            raise
         try:
             events.on_status(events.worker_no, "Opening TSMIS + signing in…")
             # Poll the cancel signal during the sign-in wait so a Stop / "Stop all"
             # aborts within ~1s instead of waiting out the full budget — and bail
             # cleanly (no AuthError modal) when the user cancelled mid-sign-in.
-            navigate_with_auth(page, should_cancel=events.is_cancelled)
+            if browser is not _ctx:  # device context already navigated and signed in
+                navigate_with_auth(page, should_cancel=events.is_cancelled)
             if events.is_cancelled():
                 events.on_log("Cancelled by user.")
                 log.info("cancelled by user during sign-in")
                 return result
-            require_signed_in(
-                page,
-                "Sign-in didn't complete - the saved session may be expired, "
-                "or automatic sign-in isn't available on this PC. Please log in.",
-            )
-            # Env backstop: navigate_with_auth accepts the page after one
-            # corrective reload WITHOUT re-confirming env/src, so verify here that
-            # the app is on the SELECTED data source / environment before writing
-            # anything into a folder labeled with it (raises PreflightError if not).
-            require_site_params(page)
-
+            _confirm_initial_signin(page, browser is _ctx, events)
             events.on_log("Logged in. Checking the report form...")
             events.on_status(events.worker_no, "Checking the report form…")
             preflight(page, spec.label, spec.data_value)
@@ -1466,20 +1484,22 @@ def run_export_combined(specs, events=None, *, routes=ROUTES, timeout_ms=None,
 
     events.on_status(events.worker_no, "Starting browser…")
     with sync_playwright() as p:
-        browser, _ctx, page = new_authed_browser(p)
+        try:
+            browser, _ctx, page = new_authed_browser(p, should_cancel=events.is_cancelled)
+        except AuthError:
+            if events.is_cancelled():
+                events.on_log("Cancelled during sign-in.")
+                return results
+            raise
         try:
             events.on_status(events.worker_no, "Opening TSMIS + signing in…")
-            navigate_with_auth(page, should_cancel=events.is_cancelled)
+            if browser is not _ctx:  # device context already navigated and signed in
+                navigate_with_auth(page, should_cancel=events.is_cancelled)
             if events.is_cancelled():
                 events.on_log("Cancelled by user.")
                 log.info("cancelled by user during sign-in")
                 return results
-            require_signed_in(
-                page,
-                "Sign-in didn't complete - the saved session may be expired, "
-                "or automatic sign-in isn't available on this PC. Please log in.",
-            )
-            require_site_params(page)
+            _confirm_initial_signin(page, browser is _ctx, events)
             events.on_log("Logged in. Checking the report form...")
             preflight(page, base.label, base.data_value)
             events.on_log(f"Ready. Exporting {len(specs)} editions together "

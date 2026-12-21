@@ -85,6 +85,10 @@ Outputs (overwritten in place):
   that shipped an empty app window through v0.20.x), and the script **fails if
   the image didn't decode** rather than writing a broken card.
 
+The screenshots use simulated sign-in results and the release version and
+route list from the code. No TSMIS access or real profile is needed. Check
+the three images before publishing. The social card uses local system fonts.
+
 The landing page lives on the **`gh-pages`** branch and keeps its own copies at
 the branch root. After regenerating, copy the three files onto `gh-pages` to
 refresh the site:
@@ -99,6 +103,6 @@ git commit -m "Refresh site screenshots" && git push
 ```
 
 Then **bump the `?v=` query on the two `og-image.png` meta URLs in the
-gh-pages `index.html`** (`og:image` + `twitter:image`, currently `?v=2`) —
+gh-pages `index.html`** (`og:image` + `twitter:image`, currently `?v=6`) —
 social scrapers cache the card by URL, so a regenerated image behind the same
 URL keeps showing the old card on new shares.

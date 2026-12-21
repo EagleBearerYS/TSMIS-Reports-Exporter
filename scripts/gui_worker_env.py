@@ -16,7 +16,7 @@ from common import (
     PreflightError, SiteUnreachableError, BROWSER_CHANNELS, CHANNEL_LABELS,
     DATA_SOURCES, DATA_SOURCE_LABELS,
     ENVIRONMENTS, ENVIRONMENT_LABELS, resolve_parallel_channel,
-    auth_state, get_site, get_url, has_valid_auth,
+    auth_state, get_site, get_url, has_valid_auth, open_edge_device_context,
     is_logged_in,
     capture_edge_login_state_from_profiles, capture_edge_login_state_over_cdp,
     capture_storage_state_if_logged_in, get_preferred_channel,
@@ -51,13 +51,14 @@ class EnvCheckWorker(threading.Thread):
             with sync_playwright() as p:
                 browser, _ctx, page = new_authed_browser(p)
                 try:
-                    navigate_with_auth(page)
+                    if browser is not _ctx:
+                        navigate_with_auth(page)
                     # The address the screenshot will show: the page's REAL
                     # URL (token fragment stripped), not just the intended one.
                     out["url"] = page_url_for_display(page) or out["url"]
                     if not is_logged_in(page):
                         out["error"] = ("Sign-in didn't complete, so the report "
-                                        "page couldn't be checked. Log in, then "
+                                        "page couldn't be checked. Sign in, then "
                                         "try again.")
                     else:
                         out["ok"] = True
@@ -143,8 +144,8 @@ def env_verdict(config_readable, reports_readable):
 
 
 class EnvScanWorker(threading.Thread):
-    """The "Check all environments" scan (Settings button + the automatic
-    run after startup/sign-in): probe EVERY data source / environment
+    """The explicit "Check all environments" scan (Settings button):
+    probe EVERY data source / environment
     combination headless, the way an export would — does sign-in complete,
     does the page load the requested site, can the report form pull data,
     and is every report type offered? The page ships its whole form in
@@ -154,7 +155,7 @@ class EnvScanWorker(threading.Thread):
     fine but can't actually pull reports" is exactly the failure this exists
     to surface.
 
-    FAST on purpose (it runs unprompted after startup): combos are drained
+    The manual scan runs in parallel where possible: combos are drained
     from a shared queue by up to 3 scanner threads, each owning its own
     Playwright/browser (the fast-mode idiom — the sync API is thread-affine)
     and pinning its target via common.set_thread_site, so the user's header
@@ -165,8 +166,7 @@ class EnvScanWorker(threading.Thread):
 
     Posts one ("env_access", dict) per combo AS IT FINISHES (the Settings
     rows and the title-bar chip update live), then ("env_access_done", dict).
-    Cancel is honored BETWEEN combos — each combo is already bounded by the
-    sign-in budget and the preflight/county timeouts."""
+    Stop interrupts sign-in and prevents starting another combination."""
 
     MAX_SCANNERS = 3
 
@@ -176,7 +176,7 @@ class EnvScanWorker(threading.Thread):
         self.cancel = cancel_event
 
     def run(self):
-        from reports import EXPORT_REPORTS
+        from reports import enabled_export_reports
         # (registry label for the verdict/UI, dropdown option text to probe &
         # select). These DIFFER for "Highway Log (PDF)": its dropdown option is the
         # same "Highway Log" the Excel export uses (the PDF is that report saved a
@@ -184,9 +184,14 @@ class EnvScanWorker(threading.Thread):
         # dropdown and would falsely flag it "missing" on every environment.
         report_specs = [(label, getattr(spec, "label", None) or label,
                          getattr(spec, "data_value", None))
-                        for label, _fmt, spec in EXPORT_REPORTS]
+                        for _i, label, _fmt, spec in enabled_export_reports()]
         combos = [(s, e) for s in DATA_SOURCES for e in ENVIRONMENTS]
-        n = min(self.MAX_SCANNERS, len(combos)) if has_valid_auth() else 1
+        # Start on the chosen target. Never let a concurrent scanner switch
+        # to the persistent Edge profile when its first target rejects the file.
+        combos.remove(get_site())
+        combos.insert(0, get_site())
+        saved = has_valid_auth()
+        n = min(self.MAX_SCANNERS, len(combos)) if saved else 1
         if n > 1:
             n = self._parallel_scanners(n)
         log.info("env scan: starting (%d combos, %d scanner browser(s), "
@@ -209,13 +214,25 @@ class EnvScanWorker(threading.Thread):
                                 src, env = work.get_nowait()
                             except queue_mod.Empty:
                                 break
-                            set_thread_site(src, env)
-                            if browser is None:
+                            first = browser is None
+                            if first and not saved:
+                                set_thread_site(src, env)
+                            if first:
                                 # Scanners run several saved-session browsers
                                 # at once -> the parallel channel (not Edge).
                                 browser, _ctx, page = new_authed_browser(
-                                    p, parallel=True)
-                            out = self.check_one(page, src, env, report_specs)
+                                    p, parallel=True, saved_only=saved,
+                                    should_cancel=self.cancel.is_set)
+                            # Open all saved browsers under the same selected
+                            # target before pinning individual combos. A
+                            # previously rejected site can still be rechecked.
+                            set_thread_site(src, env)
+                            out = self.check_one(page, src, env, report_specs,
+                                                 should_cancel=self.cancel.is_set,
+                                                 already_signed_in=first and browser is _ctx)
+                            if self.cancel.is_set():
+                                break
+                            out["device"] = browser is _ctx
                             with lock:
                                 results[out["key"]] = out
                             self.q.put(("env_access", out))
@@ -249,9 +266,9 @@ class EnvScanWorker(threading.Thread):
 
         cancelled = self.cancel.is_set()
         fatal = fatals[0] if fatals and len(fatals) == n else None
-        if fatal and not cancelled:
-            # EVERY scanner died (e.g. no usable login at all): fill the
-            # unchecked combos so no row is left saying "checking".
+        if not cancelled:
+            # Even one failed scanner may have taken a combo off the queue.
+            # Provide a verdict for every site, including interrupted starts.
             for src, env in combos:
                 key = f"{src}-{env}"
                 if key in results:
@@ -259,7 +276,7 @@ class EnvScanWorker(threading.Thread):
                 out = {"key": key, "source": src, "environment": env,
                        "label": f"{DATA_SOURCE_LABELS[src]} / "
                                 f"{ENVIRONMENT_LABELS[env]}",
-                       "status": "error", "detail": fatal, "url": "",
+                       "status": "error", "detail": fatal or "The browser check did not finish.", "url": "",
                        "reports": {}}
                 results[key] = out
                 self.q.put(("env_access", out))
@@ -292,7 +309,8 @@ class EnvScanWorker(threading.Thread):
         return n
 
     @staticmethod
-    def check_one(page, src, env, report_labels, *, budget_s=60):
+    def check_one(page, src, env, report_labels, *, budget_s=60,
+                  should_cancel=None, already_signed_in=False, advisory=False):
         """One combo's verdict — shared by this scan (all six combos) and the
         quiet ActiveEnvCheckWorker (the selected combo). Never raises: the answer
         (crashes included) rides in the returned dict's status/detail; the WHY is
@@ -305,7 +323,10 @@ class EnvScanWorker(threading.Thread):
         t0 = time.monotonic()
         try:
             try:
-                navigate_with_auth(page, budget_s=budget_s)
+                if not already_signed_in:
+                    navigate_with_auth(page, budget_s=budget_s, should_cancel=should_cancel)
+                if should_cancel and should_cancel():
+                    return out
             except SiteUnreachableError as e:
                 # Don't read page.url here: the failed goto leaves the page
                 # parked on the PREVIOUS combo's address.
@@ -373,12 +394,30 @@ class EnvScanWorker(threading.Thread):
                 out["detail"] = ("Signs in, but every report type is greyed "
                                  "out or missing here.")
                 return out
+            if advisory:
+                # The full form probe selects controls, waits for county
+                # data and may dump diagnostics. It can hold Edge for over a
+                # minute, so only a foreground scan/export may do that.
+                if not config_readable or not options:
+                    out["status"] = "unverified"
+                    out["detail"] = ("Signed in, but the environment or report list "
+                                     "could not be confirmed.")
+                elif off:
+                    out["status"] = "reports_off"
+                    out["detail"] = "Signed in. Reports unavailable here: " + ", ".join(off) + "."
+                else:
+                    out["status"] = "listed"
+                    out["detail"] = ("Signed in. Reports are listed. Use Check all "
+                                     "environments to test the form's data connection.")
+                return out
             try:
                 # The data probe, on the first AVAILABLE report type: County
                 # only enables once the site's own route/county round-trip
                 # answers (the form itself is static).
                 sel_drop, sel_dv = (avail[0] if avail
                                     else (probe[0]["label"], probe[0]["value"]))
+                if should_cancel and should_cancel():
+                    return out
                 preflight(page, sel_drop, sel_dv)
             except PreflightError:
                 out["status"] = "no_reports"
@@ -408,114 +447,86 @@ class EnvScanWorker(threading.Thread):
                      out["status"], time.monotonic() - t0, out["detail"] or "-")
 
 
-class _Superseded(Exception):
-    """Internal: the quiet env check yielded to a user task (B8)."""
-
-
-# M1-E/G6: human reasons for a failed background sign-in check, surfaced on the
-# Edge one-click chip so a work-PC user sees WHY instead of an unlit chip.
-_SIGNIN_REASONS = {
-    "no_signin": ("Edge couldn't sign in silently — the saved device session "
-                  "likely expired or Microsoft is prompting for interactive "
-                  "sign-in. Try “Retry Edge sign-in”."),
-    "denied": "Signed in, but this account isn't in the TSMIS access group.",
-    "unreachable": "The TSMIS site was unreachable — check the VPN / network.",
-    "error": "The sign-in check hit an error (see the log).",
-}
-
-
 class ActiveEnvCheckWorker(threading.Thread):
-    """The QUIET, single-combo env check for the CURRENTLY selected site, run
-    unprompted on app start and after an env switch. Where EnvScanWorker probes
-    all six combos on the user's command, this checks just ONE — the selected
-    src/env — in the background to:
-      • prove Edge one-click / device sign-in works (so the title-bar chip lights
-        without anyone pressing "Log in"), and
-      • refresh that env's report availability, feeding the Export-tab AND the
-        matrix warning flags.
-    Single browser, short sign-in budget so a managed PC's silent SSO completes
-    but an unreachable machine fails fast. Pins its own thread site so the user's
-    live header selection is never touched. QUIET on every failure (no modal) — a
-    failed check simply doesn't light the chip. `seq` lets a newer env switch
-    supersede a result still in flight.
+    """An advisory check of the selected site, optionally followed by the rest.
 
-    Posts ("env_access", verdict) [verdict["quiet"]=True] then
-    ("active_env_done", {seq, key, signed_in, via_device})."""
+    One browser, selected site first. No foreground gate, no shared cancel
+    event, and no task-ending messages. The caller pins the sign-in method
+    before launch so a file disappearing cannot race a profile handoff.
+    """
 
-    BUDGET_S = 20        # sign-in budget: enough for silent SSO, short on failure
+    BUDGET_S = 20
 
-    def __init__(self, queue, src, env, seq, supersede=None):
+    def __init__(self, queue, src, env, seq, supersede, *, device, scan_all):
         super().__init__(daemon=True, name="activeenv")
-        self.q = queue
-        self.src = src
-        self.env = env
-        self.seq = seq
-        # B8: a user task wanting the Edge profile sets this; the check yields
-        # at its next seam instead of holding the profile for the full budget.
-        self.supersede = supersede or threading.Event()
+        self.q, self.seq, self.supersede = queue, seq, supersede
+        self.device, self.scan_all = device, scan_all
+        self.target = (src, env)
 
     def run(self):
-        from reports import EXPORT_REPORTS
-        from playwright.sync_api import sync_playwright
-        report_specs = [(label, getattr(spec, "label", None) or label,
-                         getattr(spec, "data_value", None))
-                        for label, _fmt, spec in EXPORT_REPORTS]
-        key = f"{self.src}-{self.env}"
-        had_file = has_valid_auth()        # classify device vs saved-file sign-in
-        signed_in = False
-        reason = None                      # M1-E/G6: WHY a device sign-in failed
-        set_thread_site(self.src, self.env)
+        src, env = self.target
+        key = f"{src}-{env}"
+        result = {"seq": self.seq, "key": key, "signed_in": False,
+                  "had_file": not self.device, "via_device": False,
+                  "reason": None, "status": "error"}
         try:
             if self.supersede.is_set():
-                log.info("active env check: superseded before launch; yielding")
-                raise _Superseded()
+                return
+            from playwright.sync_api import sync_playwright
+            from reports import enabled_export_reports
+            specs = [(label, spec.label or label, getattr(spec, "data_value", None))
+                     for _i, label, _fmt, spec in enabled_export_reports()]
+            targets = [self.target]
+            if self.scan_all:
+                targets.extend((s, e) for s in DATA_SOURCES for e in ENVIRONMENTS
+                               if (s, e) != self.target)
+            set_thread_site(src, env)
             with sync_playwright() as p:
-                browser = None
+                if self.supersede.is_set():
+                    return
+                if self.device:
+                    browser, page = open_edge_device_context(
+                        p, should_cancel=self.supersede.is_set, budget_s=self.BUDGET_S)
+                else:
+                    browser, _ctx, page = new_authed_browser(p, saved_only=True)
                 try:
-                    # Non-parallel: a saved file → the chosen Chromium browser;
-                    # no file → the device Edge context (the path that PROVES the
-                    # one-click). Either way a 3-tuple whose first item .close()s.
-                    browser, _ctx, page = new_authed_browser(p)
-                    if self.supersede.is_set():
-                        log.info("active env check: superseded after launch; "
-                                 "yielding the Edge profile")
-                        raise _Superseded()
-                    verdict = EnvScanWorker.check_one(page, self.src, self.env,
-                                                      report_specs,
-                                                      budget_s=self.BUDGET_S)
-                    verdict["quiet"] = True    # suppress the per-combo scan log line
-                    if not self.supersede.is_set():
-                        self.q.put(("env_access", verdict))
-                        signed_in = verdict["status"] not in (
-                            "no_signin", "denied", "unreachable", "error")
-                        if not signed_in:
-                            reason = _SIGNIN_REASONS.get(
-                                verdict.get("status"),
-                                verdict.get("detail") or verdict.get("status"))
+                    for i, (src, env) in enumerate(targets):
+                        if self.supersede.is_set():
+                            break
+                        set_thread_site(src, env)
+                        verdict = EnvScanWorker.check_one(
+                            page, src, env, specs, budget_s=self.BUDGET_S,
+                            should_cancel=self.supersede.is_set,
+                            already_signed_in=self.device and i == 0, advisory=True)
+                        if self.supersede.is_set():
+                            break
+                        status = verdict["status"]
+                        if i == 0:
+                            ok = status in ("ok", "listed", "reports_off", "no_reports", "unverified")
+                            result.update(status=status, signed_in=ok, via_device=self.device and ok,
+                                          reason=None if ok else verdict["detail"])
+                        self.q.put(("env_access", dict(verdict, quiet=True, seq=self.seq,
+                                                       device=self.device)))
+                        if status == "no_signin":
+                            # Do not repeat the same interactive login challenge.
+                            break
                 finally:
-                    if browser is not None:
-                        try:
-                            browser.close()
-                        except Exception as e:
-                            log.info("active env check: browser close failed "
-                                     "(%s: %s)", type(e).__name__,
-                                     str(e).splitlines()[0] if str(e) else "")
-        except _Superseded:  # silent-ok: the yield point above already logged it
-            pass
-        except Exception as e:
-            reason = f"{type(e).__name__}: {str(e).splitlines()[0]}" if str(e) else type(e).__name__
-            log.info("active env check: %s quiet failure (%s: %s)", key,
-                     type(e).__name__, str(e).splitlines()[0] if str(e) else "")
+                    browser.close()
+        except Exception as exc:
+            log.info("sign-in check %s failed (%s: %s)", key, type(exc).__name__,
+                     str(exc).splitlines()[0] if str(exc) else "")
+            if not result["signed_in"]:
+                if isinstance(exc, SiteUnreachableError):
+                    result.update(status="unreachable", reason="Check your network or VPN connection.")
+                elif isinstance(exc, PreflightError):
+                    result.update(status="denied", reason="TSMIS denied access to this environment.")
+                elif isinstance(exc, AuthError):
+                    result.update(status="no_signin", reason="Sign-in did not finish. Sign in manually.")
+                else:
+                    result["reason"] = "The browser check failed. See the activity log."
         finally:
             set_thread_site(None, None)
-        # via_device only when we signed in WITHOUT a saved file — that's the
-        # path that actually exercised (and so proves) Edge one-click. M1-E/G6: a
-        # FAILED device attempt carries its reason so the Edge chip can say why
-        # instead of just going dark.
-        self.q.put(("active_env_done",
-                    {"seq": self.seq, "key": key, "signed_in": signed_in,
-                     "via_device": signed_in and not had_file,
-                     "had_file": had_file, "reason": None if signed_in else reason}))
+            self.q.put(("active_env_done", result))
 
 
 class LoginWorker(threading.Thread):
@@ -551,6 +562,9 @@ class LoginWorker(threading.Thread):
                 order = (["chromium", "chrome"] if pref == "chromium"
                          else ["chrome", "chromium"])
                 for ch in order:
+                    if self.cancel.is_set():
+                        self.q.put(("cancelled", None))
+                        return
                     if ch == "chromium" and "chromium" not in BROWSER_CHANNELS:
                         continue
                     try:
@@ -559,6 +573,10 @@ class LoginWorker(threading.Thread):
                     except Exception as e:
                         log.info("login: %s launch failed (%s)", ch, type(e).__name__)
                         continue
+                    if self.cancel.is_set():
+                        self._safe_close(browser)
+                        self.q.put(("cancelled", None))
+                        return
                     self._run_login_in_browser(browser, CHANNEL_LABELS[ch], log)
                     return
 
@@ -566,11 +584,17 @@ class LoginWorker(threading.Thread):
                 # back to the persistent-profile Edge recapture, validating the
                 # capture is portable before saving (a Windows device-broker/PRT
                 # session can't be reused elsewhere -> device mode instead).
+                if self.cancel.is_set():
+                    self.q.put(("cancelled", None))
+                    return
                 self.q.put(("log", "No Chrome/Chromium browser is available; "
                                    "signing in with Microsoft Edge..."))
                 edge_state = self._try_edge_persistent_login(p, log)
-                if edge_state is self._CANCELLED:
+                if self.cancel.is_set() or edge_state is self._CANCELLED:
                     self.q.put(("cancelled", None))
+                    return
+                if edge_state is False:
+                    self.q.put(("login_failed", None))
                     return
                 if edge_state:
                     # A capture from the live Edge profile can still be useless:
@@ -580,9 +604,15 @@ class LoginWorker(threading.Thread):
                     # way the engine will use it before saving it.
                     self.q.put(("log", "Checking that the captured sign-in can be "
                                        "reused for exports..."))
-                    if storage_state_is_portable(p, edge_state,
-                                                 should_cancel=self.cancel.is_set):
-                        self._save_state(edge_state)
+                    portable = storage_state_is_portable(p, edge_state,
+                                                         should_cancel=self.cancel.is_set)
+                    if self.cancel.is_set():
+                        self.q.put(("cancelled", None))
+                        return
+                    if portable:
+                        if not self._save_state(edge_state):
+                            self.q.put(("cancelled", None))
+                            return
                         self.q.put(("login_saved", None))
                         log.info("login: SAVED via Edge recapture")
                         return
@@ -595,7 +625,12 @@ class LoginWorker(threading.Thread):
                 self.q.put(("error", ("general",
                             "No usable web browser was found to sign in. Install "
                             "Google Chrome or Microsoft Edge, then try again.")))
+        except AuthError as exc:
+            self.q.put(("cancelled", None) if self.cancel.is_set() else ("login_failed", str(exc)))
         except (BrowserNotFoundError, PreflightError) as e:
+            if self.cancel.is_set():
+                self.q.put(("cancelled", None))
+                return
             # Both carry a message written for the user (PreflightError covers
             # "the TSMIS site could not be reached").
             self.q.put(("error", ("general", str(e))))
@@ -615,14 +650,30 @@ class LoginWorker(threading.Thread):
             self.q.put(("log", "Microsoft Edge could not be opened for sign-in."))
             return None
 
-        self.done.clear()
+        if self.cancel.is_set():
+            self._safe_close_context(ctx)
+            return self._CANCELLED
         self.q.put(("login_open", None))
         self.q.put(("log", "Microsoft Edge sign-in window opened. Finish signing in, "
-                           "then click \"I've finished logging in\"."))
+                           "then click \"I've signed in\"."))
         log.info("login: experimental Edge persistent profile opened")
 
-        while not self.done.wait(0.2):
-            pass
+        # Edge may be closed instead of clicking the app button. Pump
+        # Playwright on this worker so close events are actually delivered.
+        blips = 0
+        while not self.cancel.is_set() and not self.done.wait(0.2):
+            try:
+                pages = [page for page in ctx.pages if not page.is_closed()]
+                if not pages:
+                    break
+                pages[0].wait_for_timeout(75)
+                blips = 0
+            except Exception as exc:
+                # A single tab can be replaced during the sign-in redirect.
+                blips += 1
+                if blips >= 20:
+                    log.info("Edge sign-in window no longer responding (%s)", type(exc).__name__)
+                    break
 
         if self.cancel.is_set():
             self._safe_close_context(ctx)
@@ -655,7 +706,7 @@ class LoginWorker(threading.Thread):
             return state
 
         log.info("login: experimental Edge capture failed")
-        return None
+        return self._CANCELLED if self.cancel.is_set() else False
 
     def _run_login_in_browser(self, browser, label, log):
         """Drive a normal (non-persistent) headed sign-in in `browser` and save
@@ -664,8 +715,16 @@ class LoginWorker(threading.Thread):
         # Pre-granted local-network-access context: otherwise Chrome prompts
         # per sign-in and an unanswered prompt blocks the signed-in UI, so the
         # login is never detected (see common.LOGIN_BROWSER_ARGS).
-        ctx = new_login_context(browser)
-        page = ctx.new_page()
+        try:
+            ctx = new_login_context(browser)
+            page = ctx.new_page()
+        except Exception:
+            self._safe_close(browser)
+            raise
+        if self.cancel.is_set():
+            self._safe_close(browser)
+            self.q.put(("cancelled", None))
+            return
         try:
             page.goto(get_url())
         except Exception as e:
@@ -683,7 +742,6 @@ class LoginWorker(threading.Thread):
             raise SiteUnreachableError(
                 f"The TSMIS site could not be reached ({reason}). Check the "
                 "network / VPN connection, then try again.") from e
-        self.done.clear()
         self.q.put(("login_open", None))
         self.q.put(("log", f"Sign-in window opened in {label}."))
 
@@ -704,7 +762,7 @@ class LoginWorker(threading.Thread):
         captured = None
         closed = False
         blips = 0
-        while not self.done.wait(0.3):
+        while not self.cancel.is_set() and not self.done.wait(0.3):
             try:
                 ctx.cookies()                   # pump Playwright events
                 blips = 0
@@ -725,7 +783,7 @@ class LoginWorker(threading.Thread):
                     pass        # mid-navigation; retry on the next tick
 
         if closed:
-            self.q.put(("log", "Login window closed - checking your sign-in..."))
+            self.q.put(("log", "Sign-in window closed. Checking your session…"))
 
         if self.cancel.is_set():
             self._safe_close(browser)
@@ -741,8 +799,13 @@ class LoginWorker(threading.Thread):
                 pass
         self._safe_close(browser)
 
+        if self.cancel.is_set():
+            self.q.put(("cancelled", None))
+            return
         if captured:
-            self._save_state(captured)
+            if not self._save_state(captured):
+                self.q.put(("cancelled", None))
+                return
             self.q.put(("login_saved", None))
             log.info("login: SAVED via %s", label)
         elif closed:
@@ -780,6 +843,5 @@ class LoginWorker(threading.Thread):
         except Exception as e:
             log.info("login: context close failed (%s: %s)", type(e).__name__, e)
 
-    @staticmethod
-    def _save_state(state):
-        save_auth_state(state)          # logs path + cookie count
+    def _save_state(self, state):
+        return save_auth_state(state, should_cancel=self.cancel.is_set)

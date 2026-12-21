@@ -19,24 +19,24 @@ class GuiAuthMixin:
         with self._lock:
             if self._task:
                 return {"error": "A task is already running."}
-            if self._active_check:
-                self._active_check_supersede.set()   # the check yields; retry wins
-                return {"error": "Checking the sign-in status in the background — try again in a few seconds."}
+            self._interrupt_check()
             self._coord.claim_direct("login")   # claim + bump epoch (gate already checked)
             self._login_phase = "starting"
-        self.login_done.clear()
-        self.login_cancel.clear()
+            self.login_done.clear()
+            self.login_cancel.clear()
         self._set_dot("busy", "Signing in…")
         self._emit_log("Starting sign-in…")
         self._push_state()
-        LoginWorker(self._gated_queue(), self.login_done, self.login_cancel).start()
+        self._start_browser_worker(LoginWorker(self._gated_queue(), self.login_done, self.login_cancel))
         return {"ok": True}
 
     @_api_method
     def finish_login(self):
         with self._lock:
+            if self._task != "login" or self._login_phase != "open":
+                return {"error": "The sign-in window is no longer waiting."}
             self._login_phase = "saving"
-        self.login_done.set()
+            self.login_done.set()
         self._set_dot("busy", "Saving session…")
         self._push_state()
         return {"ok": True}
@@ -44,9 +44,11 @@ class GuiAuthMixin:
     @_api_method
     def cancel_login(self):
         with self._lock:
+            if self._task != "login":
+                return {"ok": True}
             self._login_phase = "cancelling"
-        self.login_cancel.set()
-        self.login_done.set()
+            self.login_cancel.set()
+            self.login_done.set()
         self._push_state()
         return {"ok": True}
 
@@ -61,9 +63,7 @@ class GuiAuthMixin:
         with self._lock:
             if self._task:
                 return {"error": "A task is already running."}
-            if self._active_check:
-                self._active_check_supersede.set()   # the check yields; retry wins
-                return {"error": "Checking the sign-in status in the background — try again in a few seconds."}
+            self._interrupt_check()
             self._coord.claim_direct("envcheck")   # claim + bump epoch (gate already checked)
         src, env = get_site()
         label = f"{DATA_SOURCE_LABELS[src]} / {ENVIRONMENT_LABELS[env]}"
@@ -72,7 +72,7 @@ class GuiAuthMixin:
         self._emit({"t": "run_started", "mode": "consolidate",
                     "label": f"Checking {label}…"})
         self._push_state()
-        EnvCheckWorker(self._gated_queue()).start()
+        self._start_browser_worker(EnvCheckWorker(self._gated_queue()))
         return {"ok": True}
 
     def _on_env_shot(self, payload):
@@ -116,9 +116,7 @@ class GuiAuthMixin:
         with self._lock:
             if self._task:
                 return {"error": "A task is already running."}
-            if self._active_check:
-                self._active_check_supersede.set()   # the check yields; retry wins
-                return {"error": "Checking the sign-in status in the background — try again in a few seconds."}
+            self._interrupt_check()
             self._coord.claim_direct("envscan")   # claim + bump epoch (gate already checked)
             for src in DATA_SOURCES:
                 for env in ENVIRONMENTS:
@@ -136,7 +134,7 @@ class GuiAuthMixin:
         self._emit({"t": "run_started", "mode": "consolidate",
                     "label": "Checking all environments…"})
         self._push_state()
-        EnvScanWorker(self._gated_queue(), self.cancel_event).start()
+        self._start_browser_worker(EnvScanWorker(self._gated_queue(), self.cancel_event))
         return {"ok": True}
 
     def _on_env_access(self, payload):
@@ -147,6 +145,17 @@ class GuiAuthMixin:
         quiet = entry.pop("quiet", False)
         entry["checked_at"] = time.strftime("%H:%M")
         with self._lock:
+            seq = entry.pop("seq", None)
+            if seq is not None and (not self._active_check or seq != self._active_check_seq
+                                    or self._active_check_supersede.is_set()):
+                return
+            device = entry.pop("device", None)
+            if device is not None:
+                entry["method"] = "device" if device else "file"
+            if device is not None and entry["key"] == "-".join(self._selected_site):
+                self._record_signin("device" if device else "file", entry["status"])
+                if seq is not None:
+                    self._selected_checked = True
             self._env_access[entry["key"]] = entry
         if not quiet:
             mark = "OK" if entry["status"] == "ok" else "PROBLEM"
@@ -154,12 +163,6 @@ class GuiAuthMixin:
         self._push_state()
 
     def _on_env_scan_done(self, payload):
-        with self._lock:
-            # A cancelled scan leaves later sites untouched — back to "not
-            # checked", never a stale spinner.
-            for key in [k for k, v in self._env_access.items()
-                        if v.get("status") == "checking"]:
-                del self._env_access[key]
         if payload.get("error"):
             self._emit_log(f"Environment check stopped: {payload['error']}")
         elif payload.get("cancelled"):
